@@ -131,7 +131,7 @@ def utf8_len(value):
     return len(value.encode("utf-8"))
 
 
-def telemetry_metrics(metrics=1, events=0, service_checks=0, bytes_sent=0, bytes_dropped_writer=0, packets_sent=1, packets_dropped_writer=0, transport="udp", tags="", bytes_dropped_queue=0, packets_dropped_queue=0, bytes_dropped_expired=0, packets_dropped_expired=0):
+def telemetry_metrics(metrics=1, events=0, service_checks=0, bytes_sent=0, bytes_dropped_writer=0, packets_sent=1, packets_dropped_writer=0, transport="udp", tags="", bytes_dropped_queue=0, packets_dropped_queue=0, bytes_dropped_expired=0, packets_dropped_expired=0, extended=False, telemetry_bytes_sent=0, telemetry_packets_sent=0, telemetry_bytes_dropped=0, telemetry_packets_dropped=0):
     tags = "," + tags if tags else ""
 
     # Expired drops have no dedicated wire metric: they're folded into the
@@ -152,7 +152,12 @@ def telemetry_metrics(metrics=1, events=0, service_checks=0, bytes_sent=0, bytes
         "datadog.dogstatsd.client.packets_dropped:{}|c|#client:py,client_version:{},client_transport:{}{}".format(reported_packets_dropped_queue + packets_dropped_writer, version, transport, tags),
         "datadog.dogstatsd.client.packets_dropped_queue:{}|c|#client:py,client_version:{},client_transport:{}{}".format(reported_packets_dropped_queue, version, transport, tags),
         "datadog.dogstatsd.client.packets_dropped_writer:{}|c|#client:py,client_version:{},client_transport:{}{}".format(packets_dropped_writer, version, transport, tags),
-    ]) + "\n"
+    ] + ([
+        "datadog.dogstatsd.client.telemetry_bytes_sent:{}|c|#client:py,client_version:{},client_transport:{}{}".format(telemetry_bytes_sent, version, transport, tags),
+        "datadog.dogstatsd.client.telemetry_packets_sent:{}|c|#client:py,client_version:{},client_transport:{}{}".format(telemetry_packets_sent, version, transport, tags),
+        "datadog.dogstatsd.client.telemetry_bytes_dropped:{}|c|#client:py,client_version:{},client_transport:{}{}".format(telemetry_bytes_dropped, version, transport, tags),
+        "datadog.dogstatsd.client.telemetry_packets_dropped:{}|c|#client:py,client_version:{},client_transport:{}{}".format(telemetry_packets_dropped, version, transport, tags),
+    ] if extended else [])) + "\n"
 
 
 class TestDogStatsd(unittest.TestCase):
@@ -1645,6 +1650,36 @@ async def print_foo():
             fake_socket.recv(2, no_wait=True)
         )
     
+    def test_pre_fork_does_not_wait_for_the_flush_interval(self):
+        EventClass = type(threading.Event())
+        real_wait = EventClass.wait
+        waits = []
+
+        def spy_wait(event, timeout=None):
+            result = real_wait(event, timeout)
+            waits.append((event, timeout, result))
+            return result
+
+        with mock.patch.object(EventClass, "wait", autospec=True, side_effect=spy_wait):
+            dogstatsd = DogStatsd(disable_buffering=False, flush_interval=10, telemetry_min_flush_interval=0)
+            dogstatsd.socket = FakeSocket()
+            stopped_thread = dogstatsd._flush_thread
+            self.assertIsNotNone(stopped_thread)
+            dogstatsd.pre_fork()
+
+        stop_waits = [(timeout, result) for event, timeout, result in waits if event is dogstatsd._flush_thread_stop]
+        self.assertEqual(stop_waits, [(10, True)])
+        self.assertFalse(stopped_thread.is_alive())
+
+        dogstatsd.post_fork_parent()
+        flush_thread = dogstatsd._flush_thread
+        self.assertIsNotNone(flush_thread)
+        dogstatsd.disable_buffering = True
+        dogstatsd.stop()
+
+        self.assertIsNone(dogstatsd._flush_thread)
+        self.assertFalse(flush_thread.is_alive())
+
     def test_aggregation_buffering_simultaneously_dgram(self):
         self._test_aggregation_buffering_simultaneously(socket.SOCK_DGRAM)
 
@@ -2177,6 +2212,86 @@ async def print_foo():
 
         # assert that _last_flush_time has been updated
         self.assertTrue(time1 < dogstatsd._last_flush_time)
+
+    def test_dedicated_telemetry_destination_excludes_telemetry_from_totals(self):
+        """A dedicated telemetry destination's own packets must not be folded into
+        bytes_sent/packets_sent: those stay a pure measure of application traffic."""
+        dogstatsd = DogStatsd(telemetry_host='foo', telemetry_min_flush_interval=0)
+        fake_socket = FakeSocket()
+        dogstatsd.socket = fake_socket
+        fake_telemetry_socket = FakeSocket()
+        dogstatsd.telemetry_socket = fake_telemetry_socket
+
+        dogstatsd.gauge('gauge', 1)
+        self.assertEqual('gauge:1|g\n', fake_socket.recv())
+        self.assert_equal_telemetry(
+            '', fake_telemetry_socket.recv(),
+            telemetry=telemetry_metrics(metrics=1, packets_sent=1, bytes_sent=10),
+        )
+
+        dogstatsd.gauge('gauge', 1)
+        self.assertEqual('gauge:1|g\n', fake_socket.recv(reset_wait=True))
+        # Without the fix, the first telemetry packet's own bytes/count would have
+        # leaked into these totals even though it went out on a different socket.
+        self.assert_equal_telemetry(
+            '', fake_telemetry_socket.recv(reset_wait=True),
+            telemetry=telemetry_metrics(metrics=1, packets_sent=1, bytes_sent=10),
+        )
+
+    def test_extended_telemetry_shared_endpoint(self):
+        dogstatsd = DogStatsd(telemetry_min_flush_interval=0, extended_telemetry=True)
+        fake_socket = FakeSocket()
+        dogstatsd.socket = fake_socket
+
+        dogstatsd.gauge('gauge', 1)
+        first = fake_socket.recv(2)
+        self.assert_equal_telemetry(
+            'gauge:1|g\n', first,
+            telemetry=telemetry_metrics(metrics=1, packets_sent=1, bytes_sent=10, extended=True),
+        )
+        # recv(2) joins the two payloads with an extra '\n' separator, on top of
+        # each payload's own trailing newline -- account for it here.
+        telemetry_size = len(first) - len('gauge:1|g\n') - 1
+
+        dogstatsd.gauge('gauge', 1)
+        second = fake_socket.recv(2, reset_wait=True)
+        # The telemetry-specific counters are a subset of the totals: the one
+        # telemetry packet sent so far shows up in both.
+        self.assert_equal_telemetry(
+            'gauge:1|g\n', second,
+            telemetry=telemetry_metrics(
+                metrics=1, packets_sent=2, bytes_sent=10 + telemetry_size,
+                extended=True, telemetry_bytes_sent=telemetry_size, telemetry_packets_sent=1,
+            ),
+        )
+
+    def test_extended_telemetry_dedicated_destination(self):
+        dogstatsd = DogStatsd(telemetry_host='foo', telemetry_min_flush_interval=0, extended_telemetry=True)
+        fake_socket = FakeSocket()
+        dogstatsd.socket = fake_socket
+        fake_telemetry_socket = FakeSocket()
+        dogstatsd.telemetry_socket = fake_telemetry_socket
+
+        dogstatsd.gauge('gauge', 1)
+        self.assertEqual('gauge:1|g\n', fake_socket.recv())
+        first_telemetry = fake_telemetry_socket.recv()
+        self.assert_equal_telemetry(
+            '', first_telemetry,
+            telemetry=telemetry_metrics(metrics=1, packets_sent=1, bytes_sent=10, extended=True),
+        )
+        telemetry_size = len(first_telemetry)
+
+        dogstatsd.gauge('gauge', 1)
+        self.assertEqual('gauge:1|g\n', fake_socket.recv(reset_wait=True))
+        # bytes_sent/packets_sent remain pure application totals; the
+        # telemetry-specific counters pick up the dedicated-socket traffic instead.
+        self.assert_equal_telemetry(
+            '', fake_telemetry_socket.recv(reset_wait=True),
+            telemetry=telemetry_metrics(
+                metrics=1, packets_sent=1, bytes_sent=10,
+                extended=True, telemetry_bytes_sent=telemetry_size, telemetry_packets_sent=1,
+            ),
+        )
 
     def test_telemetry_flush_interval_batch(self):
         dogstatsd = DogStatsd(disable_buffering=False)
@@ -2801,6 +2916,164 @@ async def print_foo():
     def test_sender_queue_no_timeout(self):
         statsd = DogStatsd(disable_background_sender=False, sender_queue_timeout=None)
         statsd.stop()
+
+    def test_telemetry_flush_does_not_lose_concurrent_increments(self):
+        """A metric reported on another thread while the sender thread is
+        mid-flush must survive the flush's reset, not be wiped out by it.
+
+        Regression test for the race where _reset_telemetry() unconditionally
+        zeroed the counters instead of subtracting exactly the snapshot that
+        was flushed, silently dropping any increment that landed in between.
+        """
+        listener_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        listener_sock.bind(('127.0.0.1', 0))
+        port = listener_sock.getsockname()[1]
+        stop_listener = threading.Event()
+
+        def drain():
+            listener_sock.settimeout(0.2)
+            while not stop_listener.is_set():
+                try:
+                    listener_sock.recvfrom(65535)
+                except socket.timeout:
+                    pass
+
+        listener_thread = threading.Thread(target=drain)
+        listener_thread.daemon = True
+        listener_thread.start()
+
+        with closing(listener_sock):
+            statsd = DogStatsd(host='127.0.0.1', port=port, disable_background_sender=False)
+            statsd._last_flush_time = 0  # force the next send to trigger a flush
+            statsd.metrics_count = 100   # pretend 100 metrics were already counted
+
+            in_flush = threading.Event()
+            released = threading.Event()
+            real_xmit_packet = statsd._xmit_packet
+
+            def paused_xmit_packet(packet, is_telemetry, queue_mode=False):
+                if is_telemetry:
+                    # Exactly between _flush_telemetry()'s snapshot and
+                    # _reset_telemetry(): let the concurrent increment land here.
+                    in_flush.set()
+                    released.wait(5)
+                return real_xmit_packet(packet, is_telemetry, queue_mode=queue_mode)
+
+            statsd._xmit_packet = paused_xmit_packet
+
+            try:
+                statsd.increment('foo')  # sender thread snapshots metrics_count == 101
+                self.assertTrue(in_flush.wait(5), "sender thread never reached the telemetry flush")
+
+                statsd.increment("concurrent")
+                released.set()
+
+                deadline = time.time() + 5
+                while time.time() < deadline and statsd.metrics_count != 1:
+                    time.sleep(0.01)
+
+                self.assertEqual(
+                    1,
+                    statsd.metrics_count,
+                    "concurrent increment was lost by the telemetry flush/reset",
+                )
+            finally:
+                statsd.stop()
+                stop_listener.set()
+                listener_thread.join(2)
+
+    def test_telemetry_flush_is_claimed_by_only_one_thread(self):
+        """With no background sender, every send reaches
+        _xmit_packet_with_telemetry() directly on whichever thread made it.
+        When the flush is overdue and two threads send concurrently, only one
+        of them must claim and send the telemetry packet -- otherwise both
+        snapshots overlap and both successful resets subtract the same
+        counters.
+
+        Regression test for _try_claim_telemetry_flush(): without it, both
+        threads would observe "it's flush time" via _is_telemetry_flush_time()
+        and both build/send/reset a telemetry packet for the same window.
+        """
+        listener_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        listener_sock.bind(('127.0.0.1', 0))
+        port = listener_sock.getsockname()[1]
+        stop_listener = threading.Event()
+
+        def drain():
+            listener_sock.settimeout(0.2)
+            while not stop_listener.is_set():
+                try:
+                    listener_sock.recvfrom(65535)
+                except socket.timeout:
+                    pass
+
+        listener_thread = threading.Thread(target=drain)
+        listener_thread.daemon = True
+        listener_thread.start()
+
+        with closing(listener_sock):
+            statsd = DogStatsd(host='127.0.0.1', port=port, disable_background_sender=True)
+            statsd._last_flush_time = 0  # force the flush to be overdue
+
+            telemetry_started = threading.Event()
+            telemetry_release = threading.Event()
+            telemetry_packets = []
+            packets_lock = threading.Lock()
+            real_xmit_packet = statsd._xmit_packet
+
+            def paused_xmit_packet(packet, is_telemetry, queue_mode=False):
+                if is_telemetry:
+                    with packets_lock:
+                        telemetry_packets.append(packet)
+                    # Hold the first sender inside its telemetry send -- i.e.
+                    # with the flush actually claimed and in progress -- so
+                    # the second sender's claim attempt below genuinely
+                    # overlaps it, instead of just racing to get there first
+                    # (threading.Barrier is also unavailable on Python 2.7,
+                    # which this suite still has to run under).
+                    telemetry_started.set()
+                    telemetry_release.wait(5)
+                return real_xmit_packet(packet, is_telemetry, queue_mode=queue_mode)
+
+            statsd._xmit_packet = paused_xmit_packet
+
+            errors = []
+
+            def send_first():
+                try:
+                    statsd.increment('foo')
+                except Exception as e:
+                    errors.append(e)
+
+            first = threading.Thread(target=send_first)
+            try:
+                first.start()
+                self.assertTrue(
+                    telemetry_started.wait(5), "first sender never reached the telemetry flush"
+                )
+
+                # The first sender now holds the flush claim and is blocked
+                # mid-send. A second sender hitting an overdue flush at this
+                # exact moment must not be able to claim and send its own
+                # telemetry packet.
+                statsd.increment('bar')
+
+                telemetry_release.set()
+                first.join(5)
+                self.assertFalse(first.is_alive(), "first sender did not finish in time")
+
+                self.assertEqual(errors, [])
+                self.assertEqual(
+                    1,
+                    len(telemetry_packets),
+                    "exactly one telemetry packet must be sent when a second sender hits an "
+                    "overdue flush while the first sender's flush is still in progress",
+                )
+            finally:
+                telemetry_release.set()
+                statsd.stop()
+                stop_listener.set()
+                listener_thread.join(2)
 
     def _call_bounded(self, func, args=(), limit=5.0):
         """Call func in a worker thread, failing if it doesn't return in time.
