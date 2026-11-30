@@ -140,24 +140,28 @@ def telemetry_metrics(metrics=1, events=0, service_checks=0, bytes_sent=0, bytes
     reported_bytes_dropped_queue = bytes_dropped_queue + bytes_dropped_expired
     reported_packets_dropped_queue = packets_dropped_queue + packets_dropped_expired
 
-    return "\n".join([
-        "datadog.dogstatsd.client.metrics:{}|c|#client:py,client_version:{},client_transport:{}{}".format(metrics, version, transport, tags),
-        "datadog.dogstatsd.client.events:{}|c|#client:py,client_version:{},client_transport:{}{}".format(events, version, transport, tags),
-        "datadog.dogstatsd.client.service_checks:{}|c|#client:py,client_version:{},client_transport:{}{}".format(service_checks, version, transport, tags),
-        "datadog.dogstatsd.client.bytes_sent:{}|c|#client:py,client_version:{},client_transport:{}{}".format(bytes_sent, version, transport, tags),
-        "datadog.dogstatsd.client.bytes_dropped:{}|c|#client:py,client_version:{},client_transport:{}{}".format(reported_bytes_dropped_queue + bytes_dropped_writer, version, transport, tags),
-        "datadog.dogstatsd.client.bytes_dropped_queue:{}|c|#client:py,client_version:{},client_transport:{}{}".format(reported_bytes_dropped_queue, version, transport, tags),
-        "datadog.dogstatsd.client.bytes_dropped_writer:{}|c|#client:py,client_version:{},client_transport:{}{}".format(bytes_dropped_writer, version, transport, tags),
-        "datadog.dogstatsd.client.packets_sent:{}|c|#client:py,client_version:{},client_transport:{}{}".format(packets_sent, version, transport, tags),
-        "datadog.dogstatsd.client.packets_dropped:{}|c|#client:py,client_version:{},client_transport:{}{}".format(reported_packets_dropped_queue + packets_dropped_writer, version, transport, tags),
-        "datadog.dogstatsd.client.packets_dropped_queue:{}|c|#client:py,client_version:{},client_transport:{}{}".format(reported_packets_dropped_queue, version, transport, tags),
-        "datadog.dogstatsd.client.packets_dropped_writer:{}|c|#client:py,client_version:{},client_transport:{}{}".format(packets_dropped_writer, version, transport, tags),
+    # u"..." templates: on Python 2, str.format() substituting a unicode
+    # value that has non-ASCII characters (e.g. a multibyte constant tag)
+    # into a plain str template raises UnicodeEncodeError trying to coerce
+    # the result back down to str -- Python 3 has no such str/unicode split.
+    return u"\n".join([
+        u"datadog.dogstatsd.client.metrics:{}|c|#client:py,client_version:{},client_transport:{}{}".format(metrics, version, transport, tags),
+        u"datadog.dogstatsd.client.events:{}|c|#client:py,client_version:{},client_transport:{}{}".format(events, version, transport, tags),
+        u"datadog.dogstatsd.client.service_checks:{}|c|#client:py,client_version:{},client_transport:{}{}".format(service_checks, version, transport, tags),
+        u"datadog.dogstatsd.client.bytes_sent:{}|c|#client:py,client_version:{},client_transport:{}{}".format(bytes_sent, version, transport, tags),
+        u"datadog.dogstatsd.client.bytes_dropped:{}|c|#client:py,client_version:{},client_transport:{}{}".format(reported_bytes_dropped_queue + bytes_dropped_writer, version, transport, tags),
+        u"datadog.dogstatsd.client.bytes_dropped_queue:{}|c|#client:py,client_version:{},client_transport:{}{}".format(reported_bytes_dropped_queue, version, transport, tags),
+        u"datadog.dogstatsd.client.bytes_dropped_writer:{}|c|#client:py,client_version:{},client_transport:{}{}".format(bytes_dropped_writer, version, transport, tags),
+        u"datadog.dogstatsd.client.packets_sent:{}|c|#client:py,client_version:{},client_transport:{}{}".format(packets_sent, version, transport, tags),
+        u"datadog.dogstatsd.client.packets_dropped:{}|c|#client:py,client_version:{},client_transport:{}{}".format(reported_packets_dropped_queue + packets_dropped_writer, version, transport, tags),
+        u"datadog.dogstatsd.client.packets_dropped_queue:{}|c|#client:py,client_version:{},client_transport:{}{}".format(reported_packets_dropped_queue, version, transport, tags),
+        u"datadog.dogstatsd.client.packets_dropped_writer:{}|c|#client:py,client_version:{},client_transport:{}{}".format(packets_dropped_writer, version, transport, tags),
     ] + ([
-        "datadog.dogstatsd.client.telemetry_bytes_sent:{}|c|#client:py,client_version:{},client_transport:{}{}".format(telemetry_bytes_sent, version, transport, tags),
-        "datadog.dogstatsd.client.telemetry_packets_sent:{}|c|#client:py,client_version:{},client_transport:{}{}".format(telemetry_packets_sent, version, transport, tags),
-        "datadog.dogstatsd.client.telemetry_bytes_dropped:{}|c|#client:py,client_version:{},client_transport:{}{}".format(telemetry_bytes_dropped, version, transport, tags),
-        "datadog.dogstatsd.client.telemetry_packets_dropped:{}|c|#client:py,client_version:{},client_transport:{}{}".format(telemetry_packets_dropped, version, transport, tags),
-    ] if extended else [])) + "\n"
+        u"datadog.dogstatsd.client.telemetry_bytes_sent:{}|c|#client:py,client_version:{},client_transport:{}{}".format(telemetry_bytes_sent, version, transport, tags),
+        u"datadog.dogstatsd.client.telemetry_packets_sent:{}|c|#client:py,client_version:{},client_transport:{}{}".format(telemetry_packets_sent, version, transport, tags),
+        u"datadog.dogstatsd.client.telemetry_bytes_dropped:{}|c|#client:py,client_version:{},client_transport:{}{}".format(telemetry_bytes_dropped, version, transport, tags),
+        u"datadog.dogstatsd.client.telemetry_packets_dropped:{}|c|#client:py,client_version:{},client_transport:{}{}".format(telemetry_packets_dropped, version, transport, tags),
+    ] if extended else [])) + u"\n"
 
 
 class TestDogStatsd(unittest.TestCase):
@@ -1004,13 +1008,20 @@ class TestDogStatsd(unittest.TestCase):
         self.assertEqual('gauge:8|g\n', dogstatsd.socket.recv())
 
     def test_unencodable_packet_is_dropped_without_raising(self):
-        # An unpaired surrogate cannot be encoded, and the writer drops the
-        # packet. Counting its bytes must not raise where the send did not.
+        # A payload that self.encoding cannot represent is dropped, and
+        # counting its bytes must not raise where the send did not. Force
+        # the encode failure with a non-ASCII character against an ascii
+        # encoding rather than an unpaired surrogate against utf-8: Python
+        # 2's utf-8 codec encodes lone surrogates leniently (CESU-8-style)
+        # instead of raising, so that trigger doesn't reproduce on every
+        # Python version the way a plain non-ASCII character against ascii
+        # does.
         self.statsd.socket = BrokenSocket()
         self.statsd._telemetry = True
+        self.statsd.encoding = "ascii"
 
         with mock.patch("datadog.dogstatsd.base.log"):
-            self.statsd.gauge("lone\ud800surrogate", 1)
+            self.statsd.gauge(u"gauge\u00e9", 1)
             self.statsd.flush()
 
         self.assertGreaterEqual(self.statsd.packets_dropped_writer, 1)
