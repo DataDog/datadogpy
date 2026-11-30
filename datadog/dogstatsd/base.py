@@ -27,7 +27,7 @@ if sys.version_info[:2] >= (3, 5):
 # pylint: disable=unused-import
 if sys.version_info[:2] >= (3, 5):
     from typing import (  # noqa: F401
-        Any, Callable, Iterable, List, Optional, Text, Tuple, Type, Union, overload,
+        Any, Callable, Dict, Iterable, List, Optional, Text, Tuple, Type, Union, overload,
     )
 
 try:
@@ -242,10 +242,46 @@ TELEMETRY_FORMATTING_STR = "\n".join(
     ]
 ) + "\n"
 
+# Extra, opt-in (extended_telemetry=True) breakdown of how much of the metrics
+# above is the client's own telemetry traffic, rather than application payloads.
+EXTENDED_TELEMETRY_FORMATTING_STR = "\n".join(
+    [
+        "datadog.dogstatsd.client.telemetry_bytes_sent:%s|c|#%s",
+        "datadog.dogstatsd.client.telemetry_packets_sent:%s|c|#%s",
+        "datadog.dogstatsd.client.telemetry_bytes_dropped:%s|c|#%s",
+        "datadog.dogstatsd.client.telemetry_packets_dropped:%s|c|#%s",
+    ]
+) + "\n"
+
 SUPPORTS_FORKING = hasattr(os, "register_at_fork") and not os.environ.get("DD_DOGSTATSD_DISABLE_FORK_SUPPORT", None)
 TRACK_INSTANCES = not os.environ.get("DD_DOGSTATSD_DISABLE_INSTANCE_TRACKING", None)
 
 _instances = weakref.WeakSet()  # type: weakref.WeakSet
+
+
+class SenderState(object):
+    STOPPED = "stopped"
+    RUNNING = "running"
+    RETRYING = "retrying"
+    DRAINING = "draining"
+    ABORTED = "aborted"
+
+
+class _ActiveSender(object):
+    """The active background sender's paired resources.
+
+    Keep the queue and thread behind one pointer so lifecycle transitions do
+    not publish a stable state where one half of the sender exists without the
+    other. A stale sender thread can only clear the active sender if both the
+    queue and thread still match this active sender.
+    """
+
+    __slots__ = ("queue", "thread")
+
+    def __init__(self, queue, thread):
+        # type: (SenderQueue, threading.Thread) -> None
+        self.queue = queue
+        self.thread = thread
 
 
 def pre_fork():
@@ -325,6 +361,7 @@ class DogStatsd(object):
         sender_queue_expiry_seconds=PENDING_PAYLOAD_EXPIRY_SECONDS,  # type: float
         track_instance=True,                    # type: bool
         socket_connect_retry=False,              # type: bool
+        extended_telemetry=False,                # type: bool
     ):  # type: (...) -> None
         """
         Initialize a DogStatsd object.
@@ -494,7 +531,7 @@ class DogStatsd(object):
         If True, a connection failure while sending a queued payload to a UNIX socket is retried
         indefinitely, backing off up to once a minute between attempts, instead of dropping the payload
         immediately. Ordinary payloads stuck retrying are eventually dropped as stale by the sender
-        queue's own expiry; replay-safe payloads never expire, so only a shutdown (stop(),
+        queue's own expiry; timestamped payloads never expire, so only a shutdown (stop(),
         disable_background_sender(), pre_fork()) can end their retrying -- and it waits up to its own
         timeout (or a bounded grace period, SENDER_UNBOUNDED_STOP_GRACE_SECONDS, for an unbounded call
         such as pre_fork()) before giving up on one, at which point it is counted as a writer drop and
@@ -528,9 +565,9 @@ class DogStatsd(object):
         Default: 0 (no wait)
         :type sender_queue_timeout: float
 
-        :param sender_queue_expiry_seconds: How long, in seconds, a non-replay-safe payload
+        :param sender_queue_expiry_seconds: How long, in seconds, a non-timestamped payload
         may sit in the sender queue before it's considered stale and dropped instead of sent.
-        Payloads that carry their own explicit timestamp (replay-safe) are exempt: delivering
+        Payloads that carry their own explicit timestamp are exempt: delivering
         those late doesn't change what they mean, so they're kept until they can be sent.
         Default: PENDING_PAYLOAD_EXPIRY_SECONDS (10.0).
         :type sender_queue_expiry_seconds: float
@@ -539,6 +576,15 @@ class DogStatsd(object):
         if supported.
         Default: True.
         :type track_instance: boolean
+
+        :param extended_telemetry: If True, also report telemetry_bytes_sent, telemetry_packets_sent,
+        telemetry_bytes_dropped and telemetry_packets_dropped, which break out how much of the client's
+        own telemetry traffic is included in the regular bytes/packets_sent/dropped totals. With a
+        dedicated telemetry destination (telemetry_host or telemetry_socket_path), telemetry traffic is
+        always excluded from those totals regardless of this setting, and these extra metrics describe
+        traffic to that dedicated destination instead.
+        Default: False.
+        :type extended_telemetry: bool
         """
 
         # RLock: _xmit_packet_attempt holds this across get_socket()/close_socket()
@@ -636,9 +682,14 @@ class DogStatsd(object):
             "client:py",
             "client_version:{}".format(__version__),
         ]
+        # Guards every read-modify-write of the telemetry counters below.
+        self._telemetry_lock = RLock()
+        # True while a telemetry packet is being built/sent.
+        self._telemetry_flush_in_progress = False
         self._reset_telemetry()
         self._telemetry_flush_interval = telemetry_min_flush_interval
         self._telemetry = not disable_telemetry
+        self.extended_telemetry = extended_telemetry
         self._last_flush_time = time.time()
 
         self._buffer_lock = RLock()
@@ -665,21 +716,18 @@ class DogStatsd(object):
         else:
             log.debug("Statsd buffering and aggregation is disabled")
 
-        self._queue = None  # type: Optional[SenderQueue]
-        self._sender_thread = None  # type: Optional[threading.Thread]
-        # Set to ask a running sender thread to stop. Also what makes its
-        # retry backoff interruptible -- see _sender_main_loop.
-        self._sender_stopping = threading.Event()
-        # The monotonic deadline by which a requested shutdown must give up
-        # on a payload stuck in the retry loop, set by _stop_sender_thread()
-        # and read by _sender_main_loop. None means no shutdown has been
-        # requested (or a fresh sender hasn't seen one yet).
+        # Paired queue/thread for the active background sender, or None when
+        # there is no active sender. Expose read-only _queue/_sender_thread
+        # compatibility properties below, but mutate the pair only via this
+        # active-sender handle so they cannot be published half-updated.
+        self._active_sender = None  # type: Optional[_ActiveSender]
+        # Background sender lifecycle state.
+        self._sender_state = SenderState.STOPPED
+        # Condition guarding sender state transitions and retry backoff waits.
+        self._sender_condition = threading.Condition()
+        # The monotonic deadline by which a draining sender must give up on
+        # pending payloads. Meaningful only while state is DRAINING.
         self._sender_stop_deadline = None  # type: Optional[float]
-        # Set by _sender_main_loop when it gives up on a payload because the
-        # deadline above passed while still retrying a connection failure --
-        # i.e. the queue did NOT fully drain even though the thread exited.
-        # _stop_sender_thread() reports this as failure rather than success.
-        self._sender_abandoned_payload = False
         self._sender_enabled = False
 
         if not disable_background_sender:
@@ -689,6 +737,22 @@ class DogStatsd(object):
 
         if TRACK_INSTANCES and track_instance:
             _instances.add(self)
+
+    @property
+    def _queue(self):
+        # type: () -> Optional[SenderQueue]
+        active_sender = self._active_sender
+        if active_sender is None:
+            return None
+        return active_sender.queue
+
+    @property
+    def _sender_thread(self):
+        # type: () -> Optional[threading.Thread]
+        active_sender = self._active_sender
+        if active_sender is None:
+            return None
+        return active_sender.thread
 
     @property
     def socket_path(self):
@@ -775,8 +839,8 @@ class DogStatsd(object):
             If set to None, wait forever. If set to zero drop the packet immediately if the queue is full.
             Default: 0 (no wait).
         :type sender_queue_timeout: float, optional
-        :param sender_queue_expiry_seconds: How long, in seconds, a non-replay-safe payload may sit in the
-            sender queue before it's considered stale and dropped instead of sent. Replay-safe payloads
+        :param sender_queue_expiry_seconds: How long, in seconds, a non-timestamped payload may sit in the
+            sender queue before it's considered stale and dropped instead of sent. Timestamped payloads
             (those carrying their own explicit timestamp) are exempt and are kept until they can be sent.
             Default: PENDING_PAYLOAD_EXPIRY_SECONDS (10.0).
         :type sender_queue_expiry_seconds: float, optional
@@ -915,7 +979,7 @@ class DogStatsd(object):
         def _flush_thread_loop(self, flush_interval):
             # type: (DogStatsd, float) -> None
             while not self._flush_thread_stop.is_set():
-                time.sleep(flush_interval)
+                self._flush_thread_stop.wait(flush_interval)
                 if not self._disable_aggregation:
                     self.flush_aggregated_metrics()
                 if not self._disable_buffering:
@@ -1219,72 +1283,139 @@ class DogStatsd(object):
         # type: () -> None
         with self._buffer_lock:
             # Buffered lines are kept in two separate batches, one per expiry
-            # policy: replay-safe metrics carry their own timestamp, the rest
+            # policy: timestamped metrics carry their own timestamp, the rest
             # are stamped on receipt.
-            self._buffer = []  # type: List[Text]           # non-replay-safe
-            self._buffer_rs = []  # type: List[Text]        # replay-safe
+            self._buffer = []  # type: List[Text]           # non-timestamped
+            self._buffer_ts = []  # type: List[Text]        # timestamped
             # Running packet size per buffer, each including the newline that
             # will join its lines, so both stay under _max_payload_size
             # independently.
             self._buffer_size = 0  # type: int
-            self._buffer_rs_size = 0  # type: int
+            self._buffer_ts_size = 0  # type: int
 
     def flush(self):
-        # type: () -> None
-        self.flush_buffered_metrics()
+        # type: () -> bool
+        """Flush the metrics buffer.
 
-    def _flush_one_buffer(self, replay_safe):
-        # type: (bool) -> None
+        :return: False if a payload was handed to the synchronous sender and
+            it failed to deliver it, True otherwise. See
+            flush_buffered_metrics().
+        """
+        return self.flush_buffered_metrics()
+
+    def _flush_one_buffer(self, timestamped):
+        # type: (bool) -> bool
         """Flush just the batch holding lines with the given expiry policy.
 
         Caller must hold self._buffer_lock (an RLock, so a re-entrant flush
         from _send_to_buffer() is fine). Only the named batch is touched: the
         other one keeps accumulating, which is the whole point of splitting
         them.
+
+        Returns False only when the payload went out through the synchronous
+        sender and that send failed; an empty batch, or one handed off to the
+        background sender, counts as success.
         """
-        if replay_safe:
-            lines = self._buffer_rs
+        if timestamped:
+            lines = self._buffer_ts
             if not lines:
-                return
-            self._buffer_rs = []
-            self._buffer_rs_size = 0
+                return True
+            self._buffer_ts = []
+            self._buffer_ts_size = 0
         else:
             lines = self._buffer
             if not lines:
-                return
+                return True
             self._buffer = []
             self._buffer_size = 0
-        self._send_to_server("\n".join(lines), replay_safe)
+        return self._send_to_server("\n".join(lines), timestamped)
 
     def flush_buffered_metrics(self):
-        # type: () -> None
+        # type: () -> bool
         """
         Flush the metrics buffer by sending the data to the server.
 
         Emits up to two packets, one per expiry policy. Lines keep their
         relative order within each packet, but ordering *between* the two is
-        not preserved: replay-safe payloads carry their own explicit
-        timestamp, and non-replay-safe ones are timestamped on receipt, so
-        neither one's meaning depends on where the other lands.
+        not preserved: timestamped payloads carry their own send time, while
+        the rest are timestamped by the Agent on receipt, so neither one's
+        meaning depends on where the other lands.
+
+        :return: False if any packet was sent synchronously and the send
+            failed (the packet was dropped and accounted in
+            packets_dropped_writer), True otherwise. Both batches are always
+            attempted, regardless of the outcome of the first.
+        """
+        sent, _ = self._flush_buffered_metrics()
+        return sent
+
+    def _flush_buffered_metrics(self, deadline=None):
+        # type: (Optional[float]) -> Tuple[bool, bool]
+        """Flush both batches, returning (sent, complete).
+
+        sent tracks synchronous send failures. complete tracks whether lines
+        remain buffered because deadline elapsed. The deadline is an absolute
+        monotonic() timestamp, which is why it stays off the public method.
         """
         with self._buffer_lock:
-            # Non-replay-safe first: it's the only batch subject to staleness
+            if deadline is not None and monotonic() >= deadline and (self._buffer or self._buffer_ts):
+                return True, False
+
+            # Non-timestamped first: it's the only batch subject to staleness
             # expiry, so give it the earliest queue position.
-            self._flush_one_buffer(False)
-            self._flush_one_buffer(True)
+            sent = self._flush_one_buffer(False)
+
+            # Don't short-circuit: the timestamped batch must be flushed even
+            # if the first packet failed.
+            return self._flush_one_buffer(True) and sent, True
 
     def flush_aggregated_metrics(self):
-        # type: () -> None
+        # type: () -> bool
         """
         Flush the aggregated metrics
-        """
-        metrics = self.aggregator.flush_aggregated_metrics()
-        for m in metrics:
-            self._report(m.name, m.metric_type, m.value, m.tags, m.rate, m.timestamp, cardinality=m.cardinality)
 
+        :return: False if any metric was sent synchronously and the send
+            failed, True otherwise. Every aggregated metric is always
+            reported, regardless of earlier failures.
+        """
+        return self._flush_aggregated_metrics()
+
+    def _flush_aggregated_metrics(self, deadline=None):
+        # type: (Optional[float]) -> bool
+        """Flush the aggregated metrics, as flush_aggregated_metrics().
+
+        deadline is an absolute monotonic() timestamp checked once per
+        metric, before attempting it -- a metric already being sent always
+        runs to completion (including any telemetry flush piggybacked onto
+        it), so the resolution is one flush item, not one socket_timeout.
+        None means no bound.
+
+        aggregator.flush_aggregated_metrics() already drained these metrics
+        out of the aggregator, so there is no buffer left for an abandoned
+        one to sit in the way a skipped buffered line does: every metric
+        not attempted once the deadline passes is accounted in
+        packets_dropped_writer instead, so none of them vanish untracked.
+        """
+        sent = True
+
+        metrics = self.aggregator.flush_aggregated_metrics()
         sampled_metrics = self.aggregator.flush_aggregated_sampled_metrics()
-        for m in sampled_metrics:
-            self._report(
+
+        for index, m in enumerate(metrics):
+            if deadline is not None and monotonic() >= deadline:
+                with self._telemetry_lock:
+                    self.packets_dropped_writer += len(metrics) - index + len(sampled_metrics)
+                return False
+            sent = self._report(
+                m.name, m.metric_type, m.value, m.tags, m.rate, m.timestamp, cardinality=m.cardinality
+            ) and sent
+
+        for index, m in enumerate(sampled_metrics):
+            if deadline is not None and monotonic() >= deadline:
+                with self._telemetry_lock:
+                    self.packets_dropped_writer += len(sampled_metrics) - index
+                return False
+            sent = self._report(
                 m.name,
                 m.metric_type,
                 m.value,
@@ -1293,7 +1424,9 @@ class DogStatsd(object):
                 m.timestamp,
                 False,
                 cardinality=m.cardinality,
-            )
+            ) and sent
+
+        return sent
 
     def gauge(
         self,
@@ -1624,28 +1757,34 @@ class DogStatsd(object):
         return "".join(parts)
 
     def _report(self, metric, metric_type, value, tags, sample_rate, timestamp=0, sampling=True, cardinality=None):
-        # type: (Text, str, Any, Optional[List[str]], Optional[float], int, bool, Optional[str]) -> None
+        # type: (Text, str, Any, Optional[List[str]], Optional[float], int, bool, Optional[str]) -> bool
         """
         Create a metric packet and send it.
 
         More information about the packets' format:
         https://docs.datadoghq.com/developers/dogstatsd/datagram_shell/?tab=metrics#the-dogstatsd-protocol
+
+        Returns False only when the packet was handed to the synchronous
+        sender and that send failed. A metric that is buffered, aggregated,
+        enqueued for the background sender, sampled out, or dropped because
+        the client is disabled is not a failure and returns True.
         """
         if value is None:
-            return
+            return True
 
         if self._enabled is not True:
-            return
+            return True
 
         if self._telemetry:
-            self.metrics_count += 1
+            with self._telemetry_lock:
+                self.metrics_count += 1
 
         if sampling:
             if sample_rate is None:
                 sample_rate = self.default_sample_rate
 
             if sample_rate != 1 and random() > sample_rate:
-                return
+                return True
         # timestamps (protocol v1.3) only allowed on gauges and counts
         allows_timestamp = metric_type == MetricType.GAUGE or metric_type == MetricType.COUNT
 
@@ -1661,28 +1800,65 @@ class DogStatsd(object):
             metric, metric_type, value, tags, sample_rate, timestamp, cardinality
         )
 
-        # A metric carrying its own explicit timestamp is replay-safe: sending
-        # it late (e.g. after sitting in the background sender queue) doesn't
-        # change what it means.
-        replay_safe = timestamp > 0
+        # A metric carrying its own explicit timestamp can be sent late (e.g.
+        # after sitting in the background sender queue) without changing what
+        # it means, so it is exempt from the queue's expiry.
+        timestamped = timestamp > 0
 
         # Send it
-        self._send(payload, replay_safe)
+        return self._send(payload, timestamped)
 
-    def _reset_telemetry(self):
-        # type: () -> None
-        self.metrics_count = 0
-        self.events_count = 0
-        self.service_checks_count = 0
-        self.bytes_sent = 0
-        self.bytes_dropped_queue = 0
-        self.bytes_dropped_writer = 0
-        self.bytes_dropped_expired = 0
-        self.packets_sent = 0
-        self.packets_dropped_queue = 0
-        self.packets_dropped_writer = 0
-        self.packets_dropped_expired = 0
-        self._last_flush_time = time.time()
+    def _reset_telemetry(self, snapshot=None):
+        # type: (Optional[Dict[str, int]]) -> None
+        """Clear the telemetry counters.
+
+        Called with no argument (startup, or a test establishing a clean
+        baseline) every counter is zeroed outright, exactly as before.
+
+        Called with a snapshot -- the exact values returned alongside the
+        packet built by _flush_telemetry() -- only those amounts are
+        subtracted instead of zeroing. That distinction matters because the
+        network send for that packet happens with _telemetry_lock released
+        (see _xmit_packet_with_telemetry): another thread can land a
+        concurrent increment after the snapshot was taken but before this
+        call runs. Subtracting exactly what was reported removes only that,
+        leaving the concurrent increment intact for the next flush instead
+        of wiping it out along with everything else.
+        """
+        with self._telemetry_lock:
+            if snapshot is None:
+                self.metrics_count = 0  # type: int
+                self.events_count = 0  # type: int
+                self.service_checks_count = 0  # type: int
+                self.bytes_sent = 0  # type: int
+                self.bytes_dropped_queue = 0  # type: int
+                self.bytes_dropped_writer = 0  # type: int
+                self.bytes_dropped_expired = 0  # type: int
+                self.packets_sent = 0  # type: int
+                self.packets_dropped_queue = 0  # type: int
+                self.packets_dropped_writer = 0  # type: int
+                self.packets_dropped_expired = 0  # type: int
+                self.telemetry_bytes_sent = 0  # type: int
+                self.telemetry_packets_sent = 0  # type: int
+                self.telemetry_bytes_dropped = 0  # type: int
+                self.telemetry_packets_dropped = 0  # type: int
+            else:
+                self.metrics_count -= snapshot["metrics_count"]
+                self.events_count -= snapshot["events_count"]
+                self.service_checks_count -= snapshot["service_checks_count"]
+                self.bytes_sent -= snapshot["bytes_sent"]
+                self.bytes_dropped_queue -= snapshot["bytes_dropped_queue"]
+                self.bytes_dropped_writer -= snapshot["bytes_dropped_writer"]
+                self.bytes_dropped_expired -= snapshot["bytes_dropped_expired"]
+                self.packets_sent -= snapshot["packets_sent"]
+                self.packets_dropped_queue -= snapshot["packets_dropped_queue"]
+                self.packets_dropped_writer -= snapshot["packets_dropped_writer"]
+                self.packets_dropped_expired -= snapshot["packets_dropped_expired"]
+                self.telemetry_bytes_sent -= snapshot["telemetry_bytes_sent"]
+                self.telemetry_packets_sent -= snapshot["telemetry_packets_sent"]
+                self.telemetry_bytes_dropped -= snapshot["telemetry_bytes_dropped"]
+                self.telemetry_packets_dropped -= snapshot["telemetry_packets_dropped"]
+            self._last_flush_time = time.time()
 
     # Aliases for backwards compatibility.
     @property
@@ -1698,90 +1874,189 @@ class DogStatsd(object):
     def _account_dropped_queue_full(self, item):
         # type: (QueuedItem) -> None
         """A payload was evicted from the sender queue to make room for a new one."""
-        self.packets_dropped_queue += 1
-        self.bytes_dropped_queue += len(payload_text(item).encode(self.encoding))
+        size = len(payload_text(item).encode(self.encoding))
+        with self._telemetry_lock:
+            self.packets_dropped_queue += 1
+            self.bytes_dropped_queue += size
 
     def _account_dropped_expired(self, item):
         # type: (QueuedItem) -> None
         """A payload sat in the sender queue longer than the configured expiry (sender_queue_expiry_seconds)."""
-        self.packets_dropped_expired += 1
-        self.bytes_dropped_expired += len(payload_text(item).encode(self.encoding))
+        size = len(payload_text(item).encode(self.encoding))
+        with self._telemetry_lock:
+            self.packets_dropped_expired += 1
+            self.bytes_dropped_expired += size
 
     def _account_dropped_writer(self, item):
         # type: (QueuedItem) -> None
         """A payload could not be written and is not being retried further."""
-        self.packets_dropped_writer += 1
-        self.bytes_dropped_writer += len(payload_text(item).encode(self.encoding))
+        size = len(payload_text(item).encode(self.encoding))
+        with self._telemetry_lock:
+            self.packets_dropped_writer += 1
+            self.bytes_dropped_writer += size
 
     def _flush_telemetry(self):
-        # type: () -> str
+        # type: () -> Tuple[str, Dict[str, int]]
+        """Snapshot the telemetry counters and format them into a packet.
+
+        The snapshot is taken under _telemetry_lock, atomically with every
+        producer thread's counter increments, so it can never observe a
+        half-updated value. It is returned alongside the formatted packet so
+        the caller can later undo exactly these amounts (_reset_telemetry())
+        rather than zeroing whatever the live counters have advanced to
+        while the packet was in flight to the server.
+        """
+        with self._telemetry_lock:
+            snapshot = {
+                "metrics_count": self.metrics_count,
+                "events_count": self.events_count,
+                "service_checks_count": self.service_checks_count,
+                "bytes_sent": self.bytes_sent,
+                "bytes_dropped_queue": self.bytes_dropped_queue,
+                "bytes_dropped_writer": self.bytes_dropped_writer,
+                "bytes_dropped_expired": self.bytes_dropped_expired,
+                "packets_sent": self.packets_sent,
+                "packets_dropped_queue": self.packets_dropped_queue,
+                "packets_dropped_writer": self.packets_dropped_writer,
+                "packets_dropped_expired": self.packets_dropped_expired,
+                "telemetry_bytes_sent": self.telemetry_bytes_sent,
+                "telemetry_packets_sent": self.telemetry_packets_sent,
+                "telemetry_bytes_dropped": self.telemetry_bytes_dropped,
+                "telemetry_packets_dropped": self.telemetry_packets_dropped,
+            }  # type: Dict[str, int]
+
         tags = self._client_tags[:]
         tags.append("client_transport:{}".format(self._transport))
         tags.extend(self.constant_tags)
         telemetry_tags = ",".join(tags)
 
-        bytes_dropped_queue = self.bytes_dropped_queue + self.bytes_dropped_expired
-        packets_dropped_queue = self.packets_dropped_queue + self.packets_dropped_expired
+        bytes_dropped_queue = snapshot["bytes_dropped_queue"] + snapshot["bytes_dropped_expired"]
+        packets_dropped_queue = snapshot["packets_dropped_queue"] + snapshot["packets_dropped_expired"]
 
-        return TELEMETRY_FORMATTING_STR % (
-            self.metrics_count,
+        packet = TELEMETRY_FORMATTING_STR % (
+            snapshot["metrics_count"],
             telemetry_tags,
-            self.events_count,
+            snapshot["events_count"],
             telemetry_tags,
-            self.service_checks_count,
+            snapshot["service_checks_count"],
             telemetry_tags,
-            self.bytes_sent,
+            snapshot["bytes_sent"],
             telemetry_tags,
-            bytes_dropped_queue + self.bytes_dropped_writer,
+            bytes_dropped_queue + snapshot["bytes_dropped_writer"],
             telemetry_tags,
             bytes_dropped_queue,
             telemetry_tags,
-            self.bytes_dropped_writer,
+            snapshot["bytes_dropped_writer"],
             telemetry_tags,
-            self.packets_sent,
+            snapshot["packets_sent"],
             telemetry_tags,
-            packets_dropped_queue + self.packets_dropped_writer,
+            packets_dropped_queue + snapshot["packets_dropped_writer"],
             telemetry_tags,
             packets_dropped_queue,
             telemetry_tags,
-            self.packets_dropped_writer,
+            snapshot["packets_dropped_writer"],
             telemetry_tags,
         )
 
+        if self.extended_telemetry:
+            packet += EXTENDED_TELEMETRY_FORMATTING_STR % (
+                snapshot["telemetry_bytes_sent"],
+                telemetry_tags,
+                snapshot["telemetry_packets_sent"],
+                telemetry_tags,
+                snapshot["telemetry_bytes_dropped"],
+                telemetry_tags,
+                snapshot["telemetry_packets_dropped"],
+                telemetry_tags,
+            )
+
+        return packet, snapshot
+
     def _is_telemetry_flush_time(self):
         # type: () -> bool
-        return self._telemetry and \
-            self._last_flush_time + self._telemetry_flush_interval < time.time()
+        with self._telemetry_lock:
+            return self._telemetry and \
+                self._last_flush_time + self._telemetry_flush_interval < time.time()
 
-    def _send_to_server(self, packet, replay_safe=False):
-        # type: (str, bool) -> None
-        # Skip the lock if the queue is None or a shutdown has already been
-        # requested -- the lock-protected recheck below is what actually has
-        # to be correct; this is purely an optimization to avoid the lock
-        # once there is clearly nothing to enqueue onto.
-        if self._queue is not None and not self._sender_stopping.is_set():
-            # Prevent a race with disable_background_sender: _sender_stopping
-            # is set BEFORE _stop_sender_thread() appends Stop, under this
-            # same lock, so rechecking it here (not just self._queue) means a
-            # racing put() either lands strictly before Stop (still open) or
-            # is rejected outright and falls through to a direct send below
-            # -- never behind Stop, where it would be silently lost once the
-            # sender reaches Stop and exits.
-            with self._buffer_lock:
-                packet_with_newline = packet + '\n'
-                if self._queue is not None and not self._sender_stopping.is_set():
-                    if replay_safe:
-                        # Never expires, so it needs no enqueued_at and no
-                        # wrapper at all: queue the bare string and let the
-                        # queue infer replay-safety from the type. Saves the
-                        # PendingPayload object (~56 bytes) per entry and
-                        # keeps these out of the cyclic GC's traversal set.
-                        self._queue.put(packet_with_newline)
-                    else:
-                        self._queue.put(PendingPayload(packet_with_newline, monotonic()))
-                    return
+    def _try_claim_telemetry_flush(self):
+        # type: () -> bool
+        """Atomically check _is_telemetry_flush_time() and, if true, claim the flush.
 
-        self._xmit_packet_with_telemetry(packet + '\n')
+        Without this, two threads could both observe "it's flush time" and
+        both build/send/reset a telemetry packet for the same window -- e.g.
+        the background sender thread and a producer thread that fell back to
+        a synchronous send because the sender's queue was already sealed for
+        shutdown. That would double-report some counters and corrupt the
+        subtract-based _reset_telemetry(snapshot) (two threads subtracting
+        overlapping snapshots from the same live counters).
+
+        This is not just a shutdown-window corner case: with
+        disable_background_sender=True (the default -- no sender thread, no
+        queue at all), every call to _send_to_server() reaches
+        _xmit_packet_with_telemetry() directly on whichever thread made it.
+        Any application sharing one DogStatsd instance across multiple
+        threads -- the normal usage pattern -- can therefore have several
+        threads racing _try_claim_telemetry_flush() concurrently in that
+        configuration, not just the one sender thread.
+
+        Returns True if this call claimed the flush; the caller MUST call
+        _release_telemetry_flush() exactly once, from a finally block, once
+        its attempt -- successful or not -- is complete. Returns False if
+        it is not flush time yet, or another thread already owns the flush
+        in progress.
+        """
+        if (
+            not self._telemetry or self._telemetry_flush_in_progress
+            or self._last_flush_time + self._telemetry_flush_interval >= time.time()
+        ):
+            return False
+
+        with self._telemetry_lock:
+            if (
+                self._telemetry
+                and not self._telemetry_flush_in_progress
+                and self._last_flush_time + self._telemetry_flush_interval < time.time()
+            ):
+                self._telemetry_flush_in_progress = True
+                return True
+            return False
+
+    def _release_telemetry_flush(self):
+        # type: () -> None
+        with self._telemetry_lock:
+            self._telemetry_flush_in_progress = False
+
+    def _send_to_server(self, packet, timestamped=False):
+        # type: (str, bool) -> bool
+        """Hand one payload to the background sender, or send it right away.
+
+        Returns False only when the payload was sent synchronously (no
+        background sender, or the sender refused the payload because it is
+        shutting down) and that send failed -- the payload was dropped and
+        accounted in packets_dropped_writer. Queuing the payload for the
+        background sender returns True: its delivery is reported separately
+        through the sender's own telemetry.
+        """
+        active_sender = self._active_sender
+        if active_sender is not None:
+            packet_with_newline = packet + '\n'
+            if timestamped:
+                # Never expires, so it needs no enqueued_at and no wrapper
+                # at all: queue the bare string and let the queue infer
+                # timestamping from the type. Saves the PendingPayload
+                # object (~56 bytes) per entry and keeps these out of the
+                # cyclic GC's traversal set.
+                item = packet_with_newline  # type: Union[str, PendingPayload]
+            else:
+                item = PendingPayload(packet_with_newline, monotonic())
+            if active_sender.queue.put(item):
+                return True
+            # Rejected: Stop is already queued, so the sender is on its way
+            # out. Fall through to a direct send, same as having no active
+            # sender at all.
+
+        # queue_mode is False here, so the result is never None.
+        return bool(self._xmit_packet_with_telemetry(packet + '\n'))
 
     def _xmit_packet_with_telemetry(self, packet, queue_mode=False):
         # type: (str, bool) -> Optional[bool]
@@ -1795,17 +2070,34 @@ class DogStatsd(object):
         """
         sent = self._xmit_packet(packet, False, queue_mode=queue_mode)
 
-        if self._is_telemetry_flush_time():
-            telemetry = self._flush_telemetry()
-            if self._xmit_packet(telemetry, True):
-                self._reset_telemetry()
-                self.packets_sent += 1
-                self.bytes_sent += len(telemetry)
-            else:
-                # Telemetry packet has been dropped, keep telemetry data for the next flush
-                self._last_flush_time = time.time()
-                self.bytes_dropped_writer += len(telemetry)
-                self.packets_dropped_writer += 1
+        if self._try_claim_telemetry_flush():
+            try:
+                telemetry, snapshot = self._flush_telemetry()
+                # A dedicated telemetry destination carries no application payloads,
+                # so its traffic is kept out of bytes/packets_sent/dropped -- those stay
+                # a pure measure of application traffic, matching the Go and Java clients.
+                dedicated = self._dedicated_telemetry_destination()
+                if self._xmit_packet(telemetry, True):
+                    self._reset_telemetry(snapshot)
+                    with self._telemetry_lock:
+                        if not dedicated:
+                            self.packets_sent += 1
+                            self.bytes_sent += len(telemetry)
+                        if self.extended_telemetry:
+                            self.telemetry_packets_sent += 1
+                            self.telemetry_bytes_sent += len(telemetry)
+                else:
+                    # Telemetry packet has been dropped, keep telemetry data for the next flush
+                    with self._telemetry_lock:
+                        self._last_flush_time = time.time()
+                        if not dedicated:
+                            self.bytes_dropped_writer += len(telemetry)
+                            self.packets_dropped_writer += 1
+                        if self.extended_telemetry:
+                            self.telemetry_bytes_dropped += len(telemetry)
+                            self.telemetry_packets_dropped += 1
+            finally:
+                self._release_telemetry_flush()
 
         return sent
 
@@ -1845,8 +2137,9 @@ class DogStatsd(object):
             return None
 
         if not is_telemetry and self._telemetry:
-            self.bytes_dropped_writer += len(packet)
-            self.packets_dropped_writer += 1
+            with self._telemetry_lock:
+                self.bytes_dropped_writer += len(packet)
+                self.packets_dropped_writer += 1
         return False
 
     def _xmit_packet_attempt(self, packet, is_telemetry, retry_eligible):
@@ -1877,8 +2170,9 @@ class DogStatsd(object):
                     mysocket.send(encoded_packet)
 
                 if not is_telemetry and self._telemetry:
-                    self.packets_sent += 1
-                    self.bytes_sent += len(packet)
+                    with self._telemetry_lock:
+                        self.packets_sent += 1
+                        self.bytes_sent += len(packet)
 
                 return True
             except socket.timeout:
@@ -1926,12 +2220,16 @@ class DogStatsd(object):
 
             return False
 
-    def _send_to_buffer(self, packet, replay_safe=False):
-        # type: (str, bool) -> None
+    def _send_to_buffer(self, packet, timestamped=False):
+        # type: (str, bool) -> bool
         """Append one serialized line to the batch matching its expiry policy.
 
+        Returns False only when appending this line overflowed its batch and
+        the resulting flush was sent synchronously and failed; the new line is
+        buffered either way.
+
         Deliberately written out per branch rather than indexing a dict by
-        replay_safe, and with the size check inlined rather than delegated to
+        timestamped, and with the size check inlined rather than delegated to
         _should_flush(): both cost real CPU at once-per-metric frequency. See
         _reset_buffer() for the measurements. The bool() coercion the dict form
         needed is gone too -- the branch treats any truthy value correctly.
@@ -1940,19 +2238,22 @@ class DogStatsd(object):
             # Length including the newline that will join this line to the
             # next, so the running total anticipates the final packet size.
             length = len(packet) + 1
+            sent = True
 
-            if replay_safe:
-                if self._buffer_rs_size + length > self._max_payload_size:
-                    self._flush_one_buffer(True)
-                self._buffer_rs.append(packet)
-                self._buffer_rs_size += length
+            if timestamped:
+                if self._buffer_ts_size + length > self._max_payload_size:
+                    sent = self._flush_one_buffer(True)
+                self._buffer_ts.append(packet)
+                self._buffer_ts_size += length
             else:
                 if self._buffer_size + length > self._max_payload_size:
-                    self._flush_one_buffer(False)
+                    sent = self._flush_one_buffer(False)
                 self._buffer.append(packet)
                 self._buffer_size += length
 
-    def _should_flush(self, length_to_be_added, replay_safe=False):
+            return sent
+
+    def _should_flush(self, length_to_be_added, timestamped=False):
         # type: (int, bool) -> bool
         """Whether adding a line of this length would overflow its batch.
 
@@ -1961,7 +2262,7 @@ class DogStatsd(object):
         part of the pre-existing surface and is convenient in tests; keep the
         two in step if either changes.
         """
-        current = self._buffer_rs_size if replay_safe else self._buffer_size
+        current = self._buffer_ts_size if timestamped else self._buffer_size
         return current + length_to_be_added + 1 > self._max_payload_size
 
     @staticmethod
@@ -2047,11 +2348,12 @@ class DogStatsd(object):
             )
 
         if self._telemetry:
-            self.events_count += 1
+            with self._telemetry_lock:
+                self.events_count += 1
 
-        # An event carrying its own explicit date_happened is replay-safe:
-        # sending it late doesn't change what it means.
-        self._send(string, replay_safe=bool(date_happened))
+        # An event carrying its own explicit date_happened can be sent late
+        # without changing what it means.
+        self._send(string, timestamped=bool(date_happened))
 
     def service_check(
         self,
@@ -2095,11 +2397,12 @@ class DogStatsd(object):
             string = u"{0}|card:{1}".format(string, cardinality)
 
         if self._telemetry:
-            self.service_checks_count += 1
+            with self._telemetry_lock:
+                self.service_checks_count += 1
 
-        # A service check carrying its own explicit timestamp is replay-safe:
-        # sending it late doesn't change what it means.
-        self._send(string, replay_safe=bool(timestamp))
+        # A service check carrying its own explicit timestamp can be sent
+        # late without changing what it means.
+        self._send(string, timestamped=bool(timestamp))
 
     @staticmethod
     def _normalize_and_join_tags(tags):
@@ -2169,37 +2472,43 @@ class DogStatsd(object):
                 log.debug("Couldn't get container ID: %s", str(e))
                 self._container_id = None
 
+    def _set_sender_state_locked(self, state):
+        # type: (str) -> None
+        if self._sender_state != state:
+            self._sender_state = state
+            self._sender_condition.notify_all()
+
     def _start_sender_thread(self, quiet=False):
         # type: (bool) -> None
         if not self._sender_enabled or self._forking:
             return
 
-        if self._queue is not None:
-            return
+        with self._sender_condition:
+            if self._active_sender is not None:
+                return
 
-        # A previous _stop_sender_thread() leaves this set; clear it before the
-        # new sender starts so it doesn't immediately think it's shutting down.
-        self._sender_stopping.clear()
-        self._sender_stop_deadline = None
-        self._sender_abandoned_payload = False
+            self._sender_stop_deadline = None
+            self._set_sender_state_locked(SenderState.RUNNING)
 
-        self._queue = SenderQueue(
-            self._sender_queue_size,
-            self._sender_queue_expiry_seconds,
-            self._account_dropped_queue_full,
-            self._account_dropped_expired,
-            put_timeout=self._sender_queue_timeout,
-        )
+            queue = SenderQueue(
+                self._sender_queue_size,
+                self._sender_queue_expiry_seconds,
+                self._account_dropped_queue_full,
+                self._account_dropped_expired,
+                put_timeout=self._sender_queue_timeout,
+            )
+            sender_thread = threading.Thread(
+                name="{}_sender_thread".format(self.__class__.__name__),
+                target=self._sender_main_loop,
+                args=(queue,)
+            )
+            sender_thread.daemon = True
+
+            self._active_sender = _ActiveSender(queue, sender_thread)
 
         if not quiet:
             log.debug("Starting background sender thread")
-        self._sender_thread = threading.Thread(
-            name="{}_sender_thread".format(self.__class__.__name__),
-            target=self._sender_main_loop,
-            args=(self._queue,)
-        )
-        self._sender_thread.daemon = True
-        self._sender_thread.start()
+        sender_thread.start()
 
     def _stop_sender_thread(self, timeout=None):
         # type: (Optional[float]) -> bool
@@ -2212,66 +2521,52 @@ class DogStatsd(object):
         # a bounded grace period instead, so it can't hang forever on a
         # payload that can genuinely never succeed.
         grace = SENDER_UNBOUNDED_STOP_GRACE_SECONDS if timeout is None else timeout
-        self._sender_stop_deadline = monotonic() + grace
-        # Setting makes _send_to_server() reject any FURTHER producer call outright.
-        self._sender_stopping.set()
+        stop_deadline = monotonic() + grace
 
-        # Set temporary var to protect from concurrent access to self._queue.
-        queue_to_close = self._queue
-        if queue_to_close is not None:
-            queue_to_close.close()
+        active_sender_to_close = self._active_sender
+        if active_sender_to_close is not None:
+            active_sender_to_close.queue.close()
 
-        # Lock ensures that nothing gets added to the queue after the check
-        # above -- see _send_to_server(), which takes this same lock and
-        # re-checks _sender_stopping before it puts.
-        with self._buffer_lock:
-            if self._queue is not None:
-                # put() lets the Stop sentinel past the size limit, so this
-                # never blocks even when the queue is full.
-                self._queue.put(Stop)
+        with self._sender_condition:
+            # Request draining once, preserving the same deadline and Stop
+            # sentinel across repeated stop() calls.
+            if self._sender_state in (SenderState.RUNNING, SenderState.RETRYING):
+                self._sender_stop_deadline = stop_deadline
+                self._set_sender_state_locked(SenderState.DRAINING)
+                active_sender = self._active_sender
+                if active_sender is not None:
+                    # put() lets the Stop sentinel past the size limit, so this
+                    # never blocks even when the queue is full.
+                    active_sender.queue.put(Stop)
 
-        thread = self._sender_thread
-        if thread is None:
-            # Nothing left to stop: no thread ever runs, so clear any residual
-            # queue.
-            with self._buffer_lock:
-                self._queue = None
-            return True
+            active_sender = self._active_sender
+            thread = None if active_sender is None else active_sender.thread
+            state = self._sender_state
+
+            if thread is None:
+                return state != SenderState.ABORTED
 
         thread.join(timeout)
         if thread.is_alive():
             # Timed out. Leave _queue in place.
             return False
 
-        # The thread exited, but that alone doesn't mean it drained: it may
-        # have hit the deadline above with a payload still stuck retrying and
-        # given up on it instead (see _sender_main_loop). That payload was
-        # never delivered, so report failure rather than claiming success.
-        abandoned = self._sender_abandoned_payload
+        with self._sender_condition:
+            return self._sender_state == SenderState.STOPPED
 
-        # _sender_main_loop clears this state on its way out when the thread
-        # has drained the queue, so this may already be a no-op; it also covers
-        # a thread that exited without draining (e.g. never actually started).
-        with self._buffer_lock:
-            self._queue = None
-        self._sender_thread = None
-        return not abandoned
-
-    def _release_sender_state(self, pending_queue):
-        # type: (SenderQueue) -> None
-        """Drop the client's pointers to this sender's queue and thread.
-
-        Called by the sender thread on its way out so the client self-heals
-        and a later enable_background_sender() can start fresh -- even when
-        this exit wasn't awaited, e.g. a stop(timeout) that timed out and the
-        caller moved on. The guards check this thread still owns the fields: a
-        newer sender may have already taken over.
-        """
-        with self._buffer_lock:
-            if self._queue is pending_queue:
-                self._queue = None
-        if self._sender_thread is threading.current_thread():
-            self._sender_thread = None
+    def _finalize_sender_exit(self, pending_queue, final_state):
+        # type: (SenderQueue, str) -> None
+        """Drop this sender's queue/thread pointers and publish its end state."""
+        with self._sender_condition:
+            active_sender = self._active_sender
+            if (
+                active_sender is not None
+                and active_sender.queue is pending_queue
+                and active_sender.thread is threading.current_thread()
+            ):
+                self._active_sender = None
+                self._sender_stop_deadline = None
+                self._set_sender_state_locked(final_state)
 
     def _sender_main_loop(self, pending_queue):
         # type: (SenderQueue) -> None
@@ -2280,7 +2575,7 @@ class DogStatsd(object):
             item = pending_queue.get()
             if item is Stop:
                 pending_queue.task_done(item)
-                self._release_sender_state(pending_queue)
+                self._finalize_sender_exit(pending_queue, SenderState.STOPPED)
                 return
 
             # payload_text() also narrows the type: 'if item is Stop' above is
@@ -2291,68 +2586,89 @@ class DogStatsd(object):
             )
 
             if sent is None:
-                # Connection trouble. A shutdown may already have been
-                # requested (see _stop_sender_thread) with a deadline this
-                # payload must be given a real chance against before it's
-                # given up on -- check that now, before requeuing, while the
-                # queue still considers this item in flight and can finish it
-                # outright instead.
-                deadline = self._sender_stop_deadline
-                if deadline is not None and monotonic() >= deadline:
-                    # The deadline has passed: give up on this payload for
-                    # good rather than requeuing it for a retry that will
-                    # never be awaited. Account for it as a writer drop --
-                    # it was never delivered -- instead of letting it vanish
-                    # with no telemetry at all.
-                    self._account_dropped_writer(item)  # type: ignore[arg-type]
-                    pending_queue.task_done(item)  # type: ignore[arg-type]
-                    self._sender_abandoned_payload = True
-                    self._release_sender_state(pending_queue)
-                    return
-
-                # Still worth retrying: keep the payload for the next attempt
-                # instead of losing it. The queue's own expiry check (on a
-                # future get()) is what eventually gives up on a payload
-                # that's been stuck for too long, unless it's replay-safe.
+                # Keep the payload for the next attempt. The queue's own
+                # expiry policy is what eventually gives up on stale payloads.
                 pending_queue.requeue_front(item)  # type: ignore[arg-type]
 
-                if deadline is None:
-                    # No shutdown requested (yet): normal interruptible
-                    # backoff. wait() returns early -- before backoff fully
-                    # elapses -- the instant a shutdown IS requested, so the
-                    # very next iteration's deadline check above fires
-                    # promptly instead of waiting out a long backoff.
-                    self._sender_stopping.wait(backoff)
-                    backoff = min(backoff * 2, SENDER_RETRY_MAX_BACKOFF)
-                else:
-                    # A shutdown was requested and its deadline hasn't
-                    # passed yet: keep retrying -- a still-recovering Agent
-                    # should still get drained -- but pace attempts instead
-                    # of hammering a connection that keeps failing, and
-                    # never sleep past the deadline.
-                    remaining = deadline - monotonic()
-                    time.sleep(min(SENDER_STOP_RETRY_INTERVAL, max(remaining, 0)))
+                abandon = False
+                delay = 0.0
+                with self._sender_condition:
+                    state = self._sender_state
+                    if state == SenderState.RUNNING:
+                        self._set_sender_state_locked(SenderState.RETRYING)
+                        delay = backoff
+                        backoff = min(backoff * 2, SENDER_RETRY_MAX_BACKOFF)
+                    elif state == SenderState.RETRYING:
+                        delay = backoff
+                        backoff = min(backoff * 2, SENDER_RETRY_MAX_BACKOFF)
+                    elif state == SenderState.DRAINING:
+                        deadline = self._sender_stop_deadline
+                        if deadline is not None and monotonic() >= deadline:
+                            abandon = True
+                        else:
+                            remaining = None if deadline is None else max(deadline - monotonic(), 0)
+                            delay = SENDER_STOP_RETRY_INTERVAL if remaining is None else min(
+                                SENDER_STOP_RETRY_INTERVAL, remaining
+                            )
+                    else:
+                        # STOPPED/ABORTED with a live sender should be rare;
+                        # don't spin.
+                        delay = SENDER_STOP_RETRY_INTERVAL
+
+                    if not abandon and delay > 0:
+                        # Check state and wait under the same lock so a
+                        # DRAINING notification cannot be missed.
+                        self._sender_condition.wait(delay)
+
+                if abandon:
+                    # Deadline reached while draining: account and finish every
+                    # outstanding task before exiting so queue joiners cannot
+                    # remain blocked.
+                    pending_queue.abandon_all(self._account_dropped_writer)
+                    self._finalize_sender_exit(pending_queue, SenderState.ABORTED)
+                    return
+
                 continue
 
             # Sent, or a definitive failure that _xmit_packet already
-            # accounted for as a dropped packet -- either way, this
-            # payload's story is over.
+            # accounted for as a dropped packet -- either way, this payload is
+            # complete.
             pending_queue.task_done(item)  # type: ignore[arg-type]
             backoff = SENDER_RETRY_INITIAL_BACKOFF
+            with self._sender_condition:
+                if self._sender_state == SenderState.RETRYING:
+                    self._set_sender_state_locked(SenderState.RUNNING)
 
     def wait_for_pending(self, timeout=None):
         # type: (Optional[float]) -> bool
         """
         Flush the buffer and wait for all queued payloads to be written to the server.
 
-        :param timeout: Maximum number of seconds to wait for the queue to
-            drain. None (the default) waits indefinitely.
+        :param timeout: How long to wait for pending metrics to be flushed.
+            None (the default) waits indefinitely. A value of 0 flushes buffered
+            metrics, then polls the queue without waiting. It returns False if the
+            queue was not empty at that moment. For a positive value, time
+            spent flushing is deducted from the time available to wait for the queue.
+            If the timeout has already expired by the time the buffered
+            flush starts, both batches remain buffered.
+            This is not a strict time limit. A flush may take up to
+            sender_queue_timeout while waiting for space in the queue, or up to
+            socket_timeout when sending via the synchronous sender. Configure
+            those timeouts as well if the call must return in a fixed time.
         :type timeout: float, optional
         :return: True if every queued payload has been sent, dropped or
-            expired, False if timeout elapsed with payloads still outstanding.
+            expired. False if timeout elapsed with queued or buffered payloads
+            still outstanding. A synchronous fallback drop counts as drained:
+            it has already been accounted in packets_dropped_writer.
         """
 
-        self.flush_buffered_metrics()
+        deadline = None if timeout is None else monotonic() + timeout
+        flush_deadline = None if timeout is None or timeout == 0 else deadline
+        # A synchronous fallback drop is already accounted; only data still
+        # buffered should skip the drain wait below.
+        _, flushed_completely = self._flush_buffered_metrics(flush_deadline)
+        if not flushed_completely:
+            return False
 
         # Avoid race with disable_background_sender. We don't need a
         # lock, just copy the value so it doesn't change between the
@@ -2362,7 +2678,10 @@ class DogStatsd(object):
         if queue is None:
             return True
 
-        return queue.join(timeout)
+        if deadline is None:
+            return queue.join()
+
+        return queue.join(max(deadline - monotonic(), 0))
 
     def pre_fork(self):
         # type: () -> None
@@ -2407,6 +2726,9 @@ class DogStatsd(object):
         # which we will fix in the next steps.
         self._socket_lock = RLock()
         self._buffer_lock = RLock()
+        self._telemetry_lock = RLock()
+        self._telemetry_flush_in_progress = False
+        self._sender_condition = threading.Condition()
 
         # Reset the buffer so we don't send metrics from the parent
         # process. Also makes sure buffer properties are consistent.
@@ -2424,9 +2746,29 @@ class DogStatsd(object):
         # type: (Optional[float]) -> bool
         """Stop the client.
 
-        Disable buffering, aggregation, background sender and flush any pending payloads to the server.
+        Disable buffering, aggregation, background sender and flush any pending
+        payloads to the server.
 
-        Client remains usable after this method, but sending metrics may block if socket_timeout is enabled.
+        Client remains usable after this method, but sending metrics may block
+        if socket_timeout is enabled.
+
+        stop() disables and drains the background sender before performing its
+        final buffered and aggregated flush. That final flush is synchronous:
+        it does not enqueue buffered payloads on the background sender, so it
+        does not use sender queue expiry/backpressure or socket_connect_retry
+        retries. The timeout below is checked once before each aggregated
+        metric, and once before the two buffered-metric batches as a whole,
+        not before each individual socket operation, so it is not a strict
+        upper bound: an item already being sent when the timeout is spent
+        always runs to completion -- up to its full configured
+        socket_timeout, or indefinitely if socket_timeout is None -- and a
+        telemetry flush piggybacked onto that same send is never itself
+        subject to this timeout either. Once the timeout has passed, no
+        further flush item is attempted. If a synchronous send fails, stop()
+        returns False and the payload is dropped. Applications that require
+        buffered payloads to participate in background-sender retries
+        should call flush() while the sender is still enabled, or call
+        wait_for_pending(timeout) before stop().
 
         :param timeout: Maximum number of seconds to wait for the background
             sender to drain its queue and exit. None (the default) waits
@@ -2438,34 +2780,34 @@ class DogStatsd(object):
             so an Agent that never comes back cannot hang stop() forever.
         :type timeout: float, optional
         :return: True if the background sender drained and stopped, and the
-            final flush and socket close ran. False if timeout (or the grace
-            period above) elapsed first, in which case neither the final
-            flush nor the socket close ran (see below) -- either because the
-            sender thread is still running, or because it gave up on a
-            payload still retrying a connection failure and dropped it
-            (counted in packets_dropped_writer) instead of delivering it. Do
-            not call stop() again while that sender is still running: it
-            queues a second internal shutdown signal that is never drained,
-            which can make wait_for_pending() block forever on the abandoned
-            queue. Use wait_for_pending() to wait for the sender instead,
-            then call stop() again once it has actually stopped.
+            final flush delivered everything still pending. False if timeout
+            (or the grace period above) elapsed first, in which case neither
+            the final flush nor the socket close ran (see below) -- either
+            because the sender thread is still running, or because it reached
+            its shutdown deadline while retrying and had to abandon the
+            remaining queued payloads (counted in packets_dropped_writer).
+            Also False when the final flush itself failed: the queue drained
+            cleanly, but a payload the synchronous sender took over could not
+            be delivered and was dropped (also counted in
+            packets_dropped_writer). The socket is still closed in that case.
         """
 
+        deadline = None if timeout is None else monotonic() + timeout
         stopped = self.disable_background_sender(timeout)
         self._disable_buffering = True
         self._disable_aggregation = True
 
         if not stopped:
-            if self._sender_abandoned_payload:
-                # The sender thread did exit, but only by giving up on a
-                # payload still retrying a connection failure once its
-                # deadline passed (see _sender_main_loop) -- that payload was
-                # dropped, not delivered, so this is not a clean stop either.
+            with self._sender_condition:
+                sender_state = self._sender_state
+            if sender_state == SenderState.ABORTED:
+                # The sender thread exited by abandoning the remaining queue at
+                # its shutdown deadline. Those payloads were accounted as writer
+                # drops, so this is still not a clean stop.
                 log.warning(
-                    "stop() gave up on a payload stuck retrying a connection failure after "
-                    "%ss; it was dropped instead of delivered (see packets_dropped_writer). "
-                    "Skipping the final flush and socket close",
-                    timeout,
+                    "stop() reached the sender shutdown deadline and dropped pending payload(s) "
+                    "instead of delivering them (see packets_dropped_writer). "
+                    "Skipping the final flush and socket close"
                 )
             else:
                 # We gave up waiting, so the sender thread is still running and
@@ -2485,9 +2827,27 @@ class DogStatsd(object):
                 )
             return False
 
-        self.flush_aggregated_metrics()
-        self.flush_buffered_metrics()
+        # Buffering and aggregation are off and the background sender is
+        # gone, so these flushes go straight out through the synchronous
+        # sender. Run both before inspecting the outcome, then report a failed
+        # send to the caller: the payload is dropped, not retried, so a True
+        # here would claim a clean stop that didn't happen.
+        flushed_aggregated = self._flush_aggregated_metrics(deadline)
+        sent_buffered, completed_buffered = self._flush_buffered_metrics(deadline)
+        # completed_buffered is False when the deadline was already gone
+        # before the second (timestamped) buffer was even attempted -- that
+        # buffer's lines are still sitting there, unsent, same as a failed
+        # send would leave them, so it must count the same way here.
+        flushed_buffered = sent_buffered and completed_buffered
         self.close_socket()
+
+        if not (flushed_aggregated and flushed_buffered):
+            log.warning(
+                "stop() drained the background sender, but the final flush failed to send "
+                "pending payload(s), which were dropped (see packets_dropped_writer)"
+            )
+            return False
+
         return True
 
 
