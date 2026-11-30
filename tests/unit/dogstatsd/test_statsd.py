@@ -2072,6 +2072,54 @@ async def print_foo():
         self.assertEqual(statsd.bytes_dropped_writer,
                          len(u"page.views:1|g|#city:montr\u00e9al\n".encode("utf-8")))
 
+    def test_telemetry_drop_on_dedicated_destination_counts_encoded_bytes(self):
+        """Mirrors test_bytes_dropped_writer_counts_wire_bytes_not_characters
+        above, but for a dropped *telemetry* packet instead of a dropped metric
+        packet: reverting _wire_len(telemetry) back to len(telemetry) in
+        _xmit_packet_with_telemetry's dropped branch would go undetected
+        without this. The metric send uses a working FakeSocket, and only the
+        dedicated telemetry destination uses a BrokenSocket, so the failure is
+        isolated to the telemetry packet; multibyte constant tags make that
+        packet's character count and wire byte count diverge.
+
+        A dedicated destination deliberately keeps telemetry's own traffic out
+        of bytes_dropped_writer/packets_dropped_writer -- those stay a pure
+        measure of application traffic (see _xmit_packet_with_telemetry) -- so
+        the counter _wire_len(telemetry) actually feeds here is the extended
+        telemetry_bytes_dropped one, which needs extended_telemetry=True to be
+        populated at all.
+        """
+        statsd = DogStatsd(
+            telemetry_host="foo",
+            telemetry_min_flush_interval=0,
+            extended_telemetry=True,
+            constant_tags=[u"city:montr\u00e9al"],
+        )
+        statsd._container_id = None
+        fake_socket = FakeSocket()
+        statsd.socket = fake_socket
+        statsd.telemetry_socket = BrokenSocket()
+
+        with mock.patch("datadog.dogstatsd.base.log"):
+            statsd.gauge("gauge", 1)
+
+        metric = fake_socket.recv()
+        self.assertEqual(u"gauge:1|g|#city:montr\u00e9al\n", metric)
+
+        expected_telemetry = telemetry_metrics(
+            bytes_sent=utf8_len(metric), tags=u"city:montr\u00e9al", extended=True,
+        )
+        # The multibyte tag makes these two diverge; only utf8_len matches
+        # what the fix charges on the wire.
+        self.assertNotEqual(len(expected_telemetry), utf8_len(expected_telemetry))
+
+        self.assertEqual(utf8_len(expected_telemetry), statsd.telemetry_bytes_dropped)
+        self.assertEqual(1, statsd.telemetry_packets_dropped)
+        # The dedicated destination's own drop never touches the
+        # application-traffic counters.
+        self.assertEqual(0, statsd.bytes_dropped_writer)
+        self.assertEqual(0, statsd.packets_dropped_writer)
+
     def test_telemetry(self):
         self.statsd.metrics_count = 1
         self.statsd.events_count = 2
