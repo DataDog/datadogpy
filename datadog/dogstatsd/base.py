@@ -2058,6 +2058,19 @@ class DogStatsd(object):
         # queue_mode is False here, so the result is never None.
         return bool(self._xmit_packet_with_telemetry(packet + '\n'))
 
+    def _wire_len(self, packet):
+        # type: (str) -> int
+        """Byte length of `packet` as it goes on the wire.
+
+        The writer already drops a packet it cannot encode without raising, so
+        counting its bytes falls back to the character count rather than
+        propagating the UnicodeEncodeError out of the send path.
+        """
+        try:
+            return len(packet.encode(self.encoding))
+        except UnicodeError:
+            return len(packet)
+
     def _xmit_packet_with_telemetry(self, packet, queue_mode=False):
         # type: (str, bool) -> Optional[bool]
         """Send one packet, optionally piggy-backing a telemetry flush.
@@ -2082,19 +2095,19 @@ class DogStatsd(object):
                     with self._telemetry_lock:
                         if not dedicated:
                             self.packets_sent += 1
-                            self.bytes_sent += len(telemetry)
+                            self.bytes_sent += self._wire_len(telemetry)
                         if self.extended_telemetry:
                             self.telemetry_packets_sent += 1
-                            self.telemetry_bytes_sent += len(telemetry)
+                            self.telemetry_bytes_sent += self._wire_len(telemetry)
                 else:
                     # Telemetry packet has been dropped, keep telemetry data for the next flush
                     with self._telemetry_lock:
                         self._last_flush_time = time.time()
                         if not dedicated:
-                            self.bytes_dropped_writer += len(telemetry)
+                            self.bytes_dropped_writer += self._wire_len(telemetry)
                             self.packets_dropped_writer += 1
                         if self.extended_telemetry:
-                            self.telemetry_bytes_dropped += len(telemetry)
+                            self.telemetry_bytes_dropped += self._wire_len(telemetry)
                             self.telemetry_packets_dropped += 1
             finally:
                 self._release_telemetry_flush()
@@ -2138,7 +2151,7 @@ class DogStatsd(object):
 
         if not is_telemetry and self._telemetry:
             with self._telemetry_lock:
-                self.bytes_dropped_writer += len(packet)
+                self.bytes_dropped_writer += self._wire_len(packet)
                 self.packets_dropped_writer += 1
         return False
 
@@ -2172,7 +2185,7 @@ class DogStatsd(object):
                 if not is_telemetry and self._telemetry:
                     with self._telemetry_lock:
                         self.packets_sent += 1
-                        self.bytes_sent += len(packet)
+                        self.bytes_sent += len(encoded_packet)
 
                 return True
             except socket.timeout:
