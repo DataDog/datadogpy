@@ -34,7 +34,6 @@ class TestAwsIntegrationV1Deprecation(DatadogAPIWithInitialization):
             message = str(deprecations[0].message)
             assert old in message and new in message, message
             assert "datadog-api-client" in message, message
-            # The warning points at the caller, not at datadogpy internals.
             assert deprecations[0].filename == __file__, deprecations[0].filename
             (_, url), _ = self.request_mock.call_args()
             assert "/api/v1/integration/aws" in url, url
