@@ -2,8 +2,6 @@
 
 ## Unreleased
 
-* [Deprecated] `api.AwsIntegration` and `api.AwsLogsIntegration` use the deprecated v1 AWS Integration API and now emit a `DeprecationWarning` naming the replacement in [datadog-api-client-python](https://github.com/DataDog/datadog-api-client-python) (`datadog_api_client.v2`).
-
 ## v0.56.0 / 2026-11-04
 
 * [Fixed] Normalize tags passed to `event()` and `service_check()` so `|` and `\n` characters (DogStatsD protocol delimiters) are replaced with `_`, consistent with the existing behavior of all metric methods. See [#953](https://github.com/DataDog/datadogpy/pull/953) (thanks @tomohiro86).
