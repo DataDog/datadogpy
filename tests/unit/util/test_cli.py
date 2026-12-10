@@ -2,6 +2,8 @@
 # This product includes software developed at Datadog (https://www.datadoghq.com/).
 # Copyright 2015-Present Datadog, Inc
 from argparse import ArgumentTypeError
+import contextlib
+import io
 from freezegun import freeze_time
 import datetime
 import unittest
@@ -212,3 +214,14 @@ class TestCLI(unittest.TestCase):
         # test invalid case
         with self.assertRaises(DateParsingError):
             parse_date_as_epoch_timestamp("foo")
+
+    def test_parse_date_does_not_write_to_stdout(self):
+        # parse_date used to leave debug print() calls in its epoch-timestamp
+        # helpers, leaking to stdout on every epoch parse and on invalid input.
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            parse_date("1700000000")       # epoch seconds
+            parse_date("1700000000000")    # epoch millis
+            with self.assertRaises(DateParsingError):
+                parse_date("not-a-date")   # falls through to epoch parsers
+        self.assertEqual("", buf.getvalue())
