@@ -175,7 +175,7 @@ class TestDogStatsd(unittest.TestCase):
         Set up a default Dogstatsd instance and mock the proc filesystem.
         """
         #
-        self.statsd = DogStatsd(telemetry_min_flush_interval=0)
+        self.statsd = DogStatsd(telemetry_min_flush_interval=0, origin_detection_enabled=False)
         self.statsd.socket = FakeSocket()
         self.statsd._reset_telemetry()
 
