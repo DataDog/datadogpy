@@ -1,6 +1,7 @@
 # Unless explicitly stated otherwise all files in this repository are licensed under the BSD-3-Clause License.
 # This product includes software developed at Datadog (https://www.datadoghq.com/).
 # Copyright 2015-Present Datadog, Inc
+import warnings
 from typing import Any, Optional
 
 from datadog.api.resources import (
@@ -11,6 +12,18 @@ from datadog.api.resources import (
     UpdatableAPISubResource,
     ListableAPISubResource,
 )
+
+
+_V1_DEPRECATION = (
+    "{old} uses the v1 AWS Integration API, which is deprecated and will be removed. "
+    "Use {new} from the datadog-api-client package (datadog_api_client.v2) instead. "
+    "See https://docs.datadoghq.com/api/latest/aws-integration/"
+)
+
+
+def _warn_v1_deprecated(old, new):
+    # type: (str, str) -> None
+    warnings.warn(_V1_DEPRECATION.format(old=old, new=new), DeprecationWarning, stacklevel=3)
 
 
 class AwsIntegration(
@@ -37,6 +50,7 @@ class AwsIntegration(
 
         >>> api.AwsIntegration.list()
         """
+        _warn_v1_deprecated("AwsIntegration.list", "AWSIntegrationApi.list_aws_accounts")
         return super(AwsIntegration, cls).get(id=cls._resource_id, **params)
 
     @classmethod
@@ -99,6 +113,7 @@ class AwsIntegration(
         account_specific_namespace_rules=account_specific_namespace_rules \
         excluded_regions=excluded_regions)
         """
+        _warn_v1_deprecated("AwsIntegration.create", "AWSIntegrationApi.create_aws_account")
         return super(AwsIntegration, cls).create(id=cls._resource_id, **body)
 
     @classmethod
@@ -201,6 +216,7 @@ class AwsIntegration(
         account_specific_namespace_rules=account_specific_namespace_rules, \
         excluded_regions=excluded_regions)
         """
+        _warn_v1_deprecated("AwsIntegration.update", "AWSIntegrationApi.update_aws_account")
         params = {}
         if body.get("account_id") and body.get("role_name"):
             params["account_id"] = body.pop("account_id")
@@ -229,6 +245,7 @@ class AwsIntegration(
 
         >>> api.AwsIntegration.delete()
         """
+        _warn_v1_deprecated("AwsIntegration.delete", "AWSIntegrationApi.delete_aws_account")
         return super(AwsIntegration, cls).delete(id=cls._resource_id, body=body)
 
     @classmethod
@@ -239,6 +256,7 @@ class AwsIntegration(
 
         >>> api.AwsIntegration.list_namespace_rules()
         """
+        _warn_v1_deprecated("AwsIntegration.list_namespace_rules", "AWSIntegrationApi.list_aws_namespaces")
         cls._sub_resource_name = "available_namespace_rules"
         return super(AwsIntegration, cls).get_items(id=cls._resource_id, **params)
 
@@ -253,5 +271,9 @@ class AwsIntegration(
 
         >>> api.AwsIntegration.generate_new_external_id()
         """
+        _warn_v1_deprecated(
+            "AwsIntegration.generate_new_external_id",
+            "AWSIntegrationApi.create_new_aws_external_id followed by AWSIntegrationApi.update_aws_account",
+        )
         cls._sub_resource_name = "generate_new_external_id"
         return super(AwsIntegration, cls).update_items(id=cls._resource_id, **params)

@@ -3,6 +3,7 @@
 # Copyright 2015-Present Datadog, Inc
 from typing import Any
 
+from datadog.api.aws_integration import _warn_v1_deprecated
 from datadog.api.resources import DeletableAPISubResource, ListableAPISubResource, AddableAPISubResource
 
 
@@ -23,6 +24,7 @@ class AwsLogsIntegration(DeletableAPISubResource, ListableAPISubResource, Addabl
 
         >>> api.AwsLogsIntegration.list_log_services()
         """
+        _warn_v1_deprecated("AwsLogsIntegration.list_log_services", "AWSLogsIntegrationApi.list_aws_logs_services")
         cls._sub_resource_name = "logs/services"
         return super(AwsLogsIntegration, cls).get_items(id=cls._resource_id, **params)
 
@@ -38,6 +40,10 @@ class AwsLogsIntegration(DeletableAPISubResource, ListableAPISubResource, Addabl
 
         >>> api.AwsLogsIntegration.add_log_lambda_arn(account_id=account_id, lambda_arn=lambda_arn)
         """
+        _warn_v1_deprecated(
+            "AwsLogsIntegration.add_log_lambda_arn",
+            "AWSIntegrationApi.update_aws_account (logs_config.lambda_forwarder.lambdas)",
+        )
         cls._sub_resource_name = "logs"
         return super(AwsLogsIntegration, cls).add_items(id=cls._resource_id, **params)
 
@@ -52,6 +58,10 @@ class AwsLogsIntegration(DeletableAPISubResource, ListableAPISubResource, Addabl
 
         >>> api.AwsLogsIntegration.save_services()
         """
+        _warn_v1_deprecated(
+            "AwsLogsIntegration.save_services",
+            "AWSIntegrationApi.update_aws_account (logs_config.lambda_forwarder.sources)",
+        )
         cls._sub_resource_name = "logs/services"
         return super(AwsLogsIntegration, cls).add_items(id=cls._resource_id, **params)
 
@@ -67,6 +77,10 @@ class AwsLogsIntegration(DeletableAPISubResource, ListableAPISubResource, Addabl
 
         >>> api.AwsLogsIntegration.delete_config(account_id=account_id, lambda_arn=lambda_arn)
         """
+        _warn_v1_deprecated(
+            "AwsLogsIntegration.delete_config",
+            "AWSIntegrationApi.update_aws_account (logs_config.lambda_forwarder.lambdas)",
+        )
         cls._sub_resource_name = "logs"
         return super(AwsLogsIntegration, cls).delete_items(id=cls._resource_id, **params)
 
@@ -89,6 +103,7 @@ class AwsLogsIntegration(DeletableAPISubResource, ListableAPISubResource, Addabl
 
         >>> api.AwsLogsIntegration.check_lambda(account_id=account_id, lambda_arn=lambda_arn)
         """
+        _warn_v1_deprecated("AwsLogsIntegration.check_lambda", "the Datadog UI (this check has no v2 API equivalent)")
         cls._sub_resource_name = "logs/check_async"
         return super(AwsLogsIntegration, cls).add_items(id=cls._resource_id, **params)
 
@@ -106,6 +121,7 @@ class AwsLogsIntegration(DeletableAPISubResource, ListableAPISubResource, Addabl
 
         >>> api.AwsLogsIntegration.check_services()
         """
+        _warn_v1_deprecated("AwsLogsIntegration.check_services", "the Datadog UI (this check has no v2 API equivalent)")
         cls._sub_resource_name = "logs/services_async"
         return super(AwsLogsIntegration, cls).add_items(id=cls._resource_id, **params)
 
@@ -117,5 +133,6 @@ class AwsLogsIntegration(DeletableAPISubResource, ListableAPISubResource, Addabl
 
         >>> api.AwsLogsIntegration.list()
         """
+        _warn_v1_deprecated("AwsLogsIntegration.list", "AWSIntegrationApi.list_aws_accounts (logs_config)")
         cls._sub_resource_name = "logs"
         return super(AwsLogsIntegration, cls).get_items(id=cls._resource_id, **params)
