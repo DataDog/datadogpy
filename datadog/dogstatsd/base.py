@@ -2807,8 +2807,6 @@ class DogStatsd(object):
 
         deadline = None if timeout is None else monotonic() + timeout
         stopped = self.disable_background_sender(timeout)
-        self._disable_buffering = True
-        self._disable_aggregation = True
 
         if not stopped:
             with self._sender_condition:
@@ -2839,6 +2837,9 @@ class DogStatsd(object):
                     timeout,
                 )
             return False
+
+        self.disable_buffering = True
+        self.disable_aggregation()
 
         # Buffering and aggregation are off and the background sender is
         # gone, so these flushes go straight out through the synchronous

@@ -3472,6 +3472,84 @@ async def print_foo():
         self.assertIs(statsd.stop(), True)
         self.assertEqual("stop.buffered:1|g\n", fake_socket.recv(no_wait=True))
 
+    def test_stop_actually_stops_the_background_flush_thread(self):
+        statsd = DogStatsd(
+            disable_background_sender=True,
+            disable_buffering=False,
+            flush_interval=10,
+            telemetry_min_flush_interval=0,
+        )
+        statsd.socket = FakeSocket()
+
+        flush_thread = statsd._flush_thread
+        self.assertIsNotNone(flush_thread, "flush thread should be running before stop()")
+        self.assertTrue(flush_thread.is_alive())
+
+        self.assertIs(statsd.stop(), True)
+
+        flush_thread.join(timeout=2.0)
+        self.assertFalse(
+            flush_thread.is_alive(),
+            "background flush thread is still running after stop()",
+        )
+        self.assertIsNone(
+            statsd._flush_thread,
+            "stop() should have cleared _flush_thread once the thread was stopped",
+        )
+
+    def test_stop_actually_stops_the_background_flush_thread_with_aggregation(self):
+        # Same as test_stop_actually_stops_the_background_flush_thread, but
+        # the flush thread is kept alive by aggregation being enabled
+        # (buffering stays disabled/default), not by buffering. stop() must
+        # tear the thread down in this case too.
+        statsd = DogStatsd(
+            disable_background_sender=True,
+            disable_aggregation=False,
+            flush_interval=10,
+            telemetry_min_flush_interval=0,
+        )
+        statsd.socket = FakeSocket()
+
+        flush_thread = statsd._flush_thread
+        self.assertIsNotNone(flush_thread, "flush thread should be running before stop()")
+        self.assertTrue(flush_thread.is_alive())
+
+        statsd.increment("stop.aggregated")
+
+        self.assertIs(statsd.stop(), True)
+
+        flush_thread.join(timeout=2.0)
+        self.assertFalse(
+            flush_thread.is_alive(),
+            "background flush thread is still running after stop()",
+        )
+        self.assertIsNone(
+            statsd._flush_thread,
+            "stop() should have cleared _flush_thread once the thread was stopped",
+        )
+
+    def test_stop_actually_stops_the_background_sender_thread(self):
+        # Companion to the two flush-thread tests above: stop() must also
+        # tear down the background sender thread, not just the flush thread.
+        statsd = DogStatsd(disable_background_sender=False, disable_telemetry=True)
+        statsd.socket = FakeSocket()
+
+        sender_thread = statsd._sender_thread
+        self.assertIsNotNone(sender_thread, "sender thread should be running before stop()")
+        self.assertTrue(sender_thread.is_alive())
+
+        self.assertIs(statsd.stop(), True)
+
+        sender_thread.join(timeout=2.0)
+        self.assertFalse(
+            sender_thread.is_alive(),
+            "background sender thread is still running after stop()",
+        )
+        self.assertIsNone(
+            statsd._sender_thread,
+            "stop() should have cleared _sender_thread once the thread was stopped",
+        )
+
     def test_stop_final_flush_always_attempts_both_buffers_once_started(self):
         # The deadline is checked once, before the buffered flush starts --
         # not between its two packets -- so once started, both are always
