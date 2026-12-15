@@ -21,6 +21,7 @@ def test_sender_mode(disable_background_sender, disable_buffering, wait_for_pend
     foo, bar = socket.socketpair(socket.AF_UNIX, socket_kind, 0)
     statsd = DogStatsd(
         telemetry_min_flush_interval=0,
+        origin_detection_enabled=False,
         disable_background_sender=disable_background_sender,
         disable_buffering=disable_buffering,
         socket_timeout=socket_timeout,
@@ -118,6 +119,7 @@ def test_fork_hooks(disable_background_sender, disable_buffering):
 def test_buffering_with_context():
     statsd = DogStatsd(
         telemetry_min_flush_interval=0,
+        origin_detection_enabled=False,
         disable_buffering=False,
     )
 
