@@ -2386,7 +2386,7 @@ class DogStatsd(object):
         """
         message = DogStatsd._escape_service_check_message(message) if message is not None else ""
 
-        string = u"_sc|{0}|{1}".format(check_name, status)
+        string = u"|".join((u"_sc", check_name, u"{0}".format(status)))
 
         # Append all client level tags to every status check
         tags = self._add_constant_tags(tags)
