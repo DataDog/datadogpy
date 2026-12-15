@@ -2820,6 +2820,8 @@ class DogStatsd(object):
                     "instead of delivering them (see packets_dropped_writer). "
                     "Skipping the final flush and socket close"
                 )
+                self.disable_buffering = True
+                self.disable_aggregation()
             else:
                 # We gave up waiting, so the sender thread is still running and
                 # still owns the socket -- it can be parked inside a send() with
