@@ -709,8 +709,6 @@ class DogStatsd(object):
         self._flush_thread = None  # type: Optional[threading.Thread]
         self._flush_thread_stop = threading.Event()
         self.aggregator = Aggregator(max_metric_samples_per_context, self.cardinality)
-        # Indicates if the process is about to fork, so we shouldn't start any new threads yet.
-        self._forking = False
 
         if not self._disable_buffering:
             self._send = self._send_to_buffer
@@ -976,9 +974,6 @@ class DogStatsd(object):
                 log.debug(
                     "the set flush interval is less then the minimum"
                 )
-            return
-
-        if self._forking:
             return
 
         if self._flush_thread is not None:
@@ -2501,7 +2496,7 @@ class DogStatsd(object):
 
     def _start_sender_thread(self, quiet=False, resume_queue=None):
         # type: (bool, Optional[SenderQueue]) -> None
-        if not self._sender_enabled or self._forking:
+        if not self._sender_enabled:
             return
 
         with self._sender_condition:
@@ -2535,11 +2530,14 @@ class DogStatsd(object):
 
     def _stop_sender_thread(self, timeout=None):
         # type: (Optional[float]) -> bool
-        # Ask the sender to stop and drain, abandoning a payload stuck in
-        # its retry loop only once the caller's own timeout (or, if
-        # unbounded, SENDER_UNBOUNDED_STOP_GRACE_SECONDS) elapses. Used by
-        # stop()/disable_background_sender(), which want the queue delivered
-        # if at all possible. Not used by pre_fork(): see
+        # Ask the sender to stop, with a deadline it must honor BEFORE
+        # abandoning a payload stuck in its retry-by-requeuing loop (see
+        # _sender_main_loop): a bounded caller's own timeout IS that
+        # deadline, so the sender keeps retrying for close to as long as the
+        # caller asked instead of giving up the instant a shutdown is
+        # requested. An unbounded caller (timeout=None) gets a bounded grace
+        # period instead, so it can't hang forever on a payload that can
+        # genuinely never succeed. Not used by pre_fork(): see
         # _pause_sender_thread_for_fork(), which never drains or abandons.
         grace = SENDER_UNBOUNDED_STOP_GRACE_SECONDS if timeout is None else timeout
         stop_deadline = monotonic() + grace
