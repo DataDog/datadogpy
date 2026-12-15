@@ -31,7 +31,7 @@ import pytest
 # Datadog libraries
 from datadog import initialize, statsd
 from datadog import __version__ as version
-from datadog.dogstatsd.base import DEFAULT_BUFFERING_FLUSH_INTERVAL, DEFAULT_HOST, DEFAULT_PORT, DogStatsd, MIN_SEND_BUFFER_SIZE, PENDING_PAYLOAD_EXPIRY_SECONDS, PendingPayload, SenderQueue, SenderState, Stop, UDP_OPTIMAL_PAYLOAD_LENGTH, SENDER_RETRY_MAX_BACKOFF, UDS_OPTIMAL_PAYLOAD_LENGTH
+from datadog.dogstatsd.base import DEFAULT_BUFFERING_FLUSH_INTERVAL, DEFAULT_HOST, DEFAULT_PORT, DogStatsd, MIN_SEND_BUFFER_SIZE, PENDING_PAYLOAD_EXPIRY_SECONDS, Pause, PendingPayload, SenderQueue, SenderState, Stop, UDP_OPTIMAL_PAYLOAD_LENGTH, SENDER_RETRY_MAX_BACKOFF, UDS_OPTIMAL_PAYLOAD_LENGTH
 from datadog.dogstatsd.sender_queue import is_timestamped, payload_text
 from datadog.util.compat import monotonic as sender_queue_clock
 from datadog.dogstatsd.context import TimedContextManagerDecorator
@@ -3186,6 +3186,60 @@ async def print_foo():
         pending_queue.task_done(got)
         self.assertIs(pending_queue.join(0), True)
 
+    def test_queue_interrupt_wakes_a_blocked_get_without_sealing(self):
+        # Unlike put(Stop), interrupt() must not seal the queue.
+        pending_queue = SenderQueue(
+            maxsize=0,
+            expiry_seconds=100.0,
+            on_drop_queue_full=lambda item: self.fail("unexpected full drop"),
+            on_drop_expired=lambda item: self.fail("unexpected expiry drop"),
+        )
+
+        result = {}
+
+        def blocked_get():
+            result["item"] = pending_queue.get()
+
+        t = threading.Thread(target=blocked_get)
+        t.daemon = True
+        t.start()
+        time.sleep(0.1)  # let get() reach its blocking wait
+
+        t0 = time.time()
+        pending_queue.interrupt()
+        t.join(2.0)
+        self.assertFalse(t.is_alive(), "interrupt() did not wake the blocked get()")
+        self.assertLess(time.time() - t0, 2.0)
+        self.assertIs(result["item"], Pause)
+        pending_queue.task_done(Pause)
+
+        self.assertTrue(pending_queue.put(PendingPayload("after-interrupt\n", sender_queue_clock())))
+        got = pending_queue.get()
+        self.assertEqual(payload_text(got), "after-interrupt\n")
+        pending_queue.task_done(got)
+        self.assertIs(pending_queue.join(0), True)
+
+    def test_queue_discard_leading_pause(self):
+        # Pause can be left unconsumed at the front (PAUSING exits without
+        # calling get() again); discard_leading_pause() must clear it.
+        pending_queue = SenderQueue(
+            maxsize=0,
+            expiry_seconds=100.0,
+            on_drop_queue_full=lambda item: self.fail("unexpected full drop"),
+            on_drop_expired=lambda item: self.fail("unexpected expiry drop"),
+        )
+        pending_queue.put(PendingPayload("real.payload\n", sender_queue_clock()))
+        pending_queue.interrupt()
+
+        pending_queue.discard_leading_pause()
+        got = pending_queue.get()
+        self.assertIsNot(got, Pause, "discard_leading_pause() should have removed it")
+        self.assertEqual(payload_text(got), "real.payload\n")
+        pending_queue.task_done(got)
+        self.assertIs(pending_queue.join(0), True)
+
+        pending_queue.discard_leading_pause()  # no-op: nothing left to discard
+
     def test_queue_join_timeout_returns_as_soon_as_the_queue_drains(self):
         # A generous timeout must not be waited out: join() returns as soon as
         # the last task is done.
@@ -5129,27 +5183,82 @@ async def print_foo():
         self.assertFalse(flush_thread.is_alive(), "periodic flush thread should have been stopped")
         self.assertIsNone(statsd._flush_thread)
 
-    def test_pre_fork_is_bounded_with_a_stuck_timestamped_payload(self):
-        # Same starvation, reached through pre_fork() -- which matters more:
-        # it is installed as an os.register_at_fork hook, has no timeout
-        # parameter, and would therefore block any fork() in the process.
+    def test_pre_fork_does_not_drop_or_wait_out_a_stuck_retrying_payload(self):
+        # Regression for the fork-stall incident (pre_fork() used to abandon
+        # a stuck payload after a grace period, blocking the fork). It must
+        # neither wait nor drop: pause and hand the queue to
+        # post_fork_parent() to resume. Inflating the unbounded grace
+        # constant here (unused by pre_fork() now) proves that.
+        statsd = self._unreachable_retrying_client()
+        statsd.gauge_with_timestamp("timestamped.metric", 1, timestamp=int(time.time()))
+        time.sleep(0.1)  # let the sender pick it up and start retrying
+
+        # pre_fork()/post_fork_parent() must run on the same thread: both
+        # touch _config_lock, a threading.RLock.
+        def sequence():
+            with patch("datadog.dogstatsd.base.SENDER_UNBOUNDED_STOP_GRACE_SECONDS", 30.0):
+                statsd.pre_fork()
+            paused_queue = statsd._paused_sender_queue
+            # Read before post_fork_parent() starts a new thread consuming
+            # from it, to avoid racing that thread's own get().
+            paused_queue_empty = paused_queue.empty() if paused_queue is not None else None
+            dropped_after_pre_fork = statsd.packets_dropped_writer
+            sender_after_pre_fork = statsd._sender_thread
+            statsd.post_fork_parent()
+            return (
+                paused_queue,
+                paused_queue_empty,
+                dropped_after_pre_fork,
+                sender_after_pre_fork,
+                statsd._sender_thread,
+                statsd._paused_sender_queue,
+            )
+
+        t0 = time.time()
+        (
+            paused_queue,
+            paused_queue_empty,
+            dropped_after_pre_fork,
+            sender_after_pre_fork,
+            sender_after_post_fork,
+            paused_queue_after_post_fork,
+        ) = self._call_bounded(sequence, ())
+        self.assertLess(time.time() - t0, 5.0, "pre_fork() would have blocked os.fork()")
+
+        self.assertIsNone(sender_after_pre_fork, "pre_fork() should have stopped the sender")
+        self.assertEqual(dropped_after_pre_fork, 0, "pre_fork() must not drop a stuck payload")
+        self.assertIsNotNone(paused_queue, "pre_fork() should hand the queue to post_fork_parent()")
+        self.assertFalse(paused_queue_empty, "the pending payload should still be queued")
+
+        self.assertIsNotNone(sender_after_post_fork, "post_fork_parent() should resume a sender thread")
+        self.assertIsNone(paused_queue_after_post_fork, "the handoff queue should be consumed")
+        self.assertEqual(statsd.packets_dropped_writer, 0)
+        statsd.stop(1.0)
+
+    def test_post_fork_child_does_not_resume_the_parents_backlog(self):
+        # The child must not redeliver the parent's queued payload -- that
+        # would duplicate it.
         statsd = self._unreachable_retrying_client()
         statsd.gauge_with_timestamp("timestamped.metric", 1, timestamp=int(time.time()))
         time.sleep(0.1)
 
-        # Run it on a worker so a regression fails this assertion instead of
-        # hanging the suite. That means _config_lock -- which pre_fork()
-        # deliberately acquires and leaves held for post_fork_parent() to
-        # release -- ends up owned by a thread that then exits, so this
-        # instance is deliberately abandoned rather than restored. It is
-        # constructed with track_instance=False precisely so nothing else can
-        # ever try to take that lock again.
-        with patch("datadog.dogstatsd.base.SENDER_UNBOUNDED_STOP_GRACE_SECONDS", 0.3):
-            t0 = time.time()
-            self._call_bounded(statsd.pre_fork, ())
-            self.assertLess(time.time() - t0, 5.0, "pre_fork() would have blocked os.fork()")
-        self.assertIsNone(statsd._sender_thread, "pre_fork() should have stopped the sender")
-        self.assertEqual(statsd.packets_dropped_writer, 1, "the abandoned payload must be accounted for")
+        def sequence():
+            statsd.pre_fork()
+            paused_queue = statsd._paused_sender_queue
+            paused_queue_empty = paused_queue.empty() if paused_queue is not None else None
+            statsd.post_fork_child()
+            return paused_queue, paused_queue_empty, statsd._sender_thread, statsd._queue
+
+        paused_queue, paused_queue_empty, sender_thread, queue = self._call_bounded(sequence, ())
+
+        self.assertIsNotNone(paused_queue)
+        self.assertFalse(paused_queue_empty)
+        try:
+            self.assertIsNotNone(sender_thread, "post_fork_child() should start a fresh sender")
+            self.assertIsNot(queue, paused_queue, "the child must not reuse the parent's queue")
+            self.assertTrue(queue.empty(), "the child's queue must start empty")
+        finally:
+            statsd.stop(1.0)
 
     def test_stop_interrupts_a_long_retry_backoff_instead_of_waiting_it_out(self):
         # The backoff cap is a full minute. A plain time.sleep() would make

@@ -11,12 +11,17 @@ if sys.version_info[:2] >= (3, 5):
     from typing import Callable, Dict, Optional, Union  # noqa: F401
 
 
-# Sentinel telling the background sender thread to shut down.
+# Sentinel telling the background sender thread to shut down for good.
 Stop = object()
 
+# Sentinel telling the background sender thread to stop right now, for a
+# fork, without draining or sealing the queue (see interrupt()): unlike
+# Stop, the same queue can still be used afterward by a later sender thread.
+Pause = object()
+
 # What the queue can hold. A payload is either a bare string (timestamped, no
-# expiry state needed) or a PendingPayload (subject to expiry); Stop is the
-# only other thing that ever goes in, and is matched by identity.
+# expiry state needed) or a PendingPayload (subject to expiry); Stop and
+# Pause are the only other things that ever go in, and are matched by identity.
 if sys.version_info[:2] >= (3, 5):
     QueuedItem = Union[str, "PendingPayload"]  # noqa: F401
     QueuedItemOrStop = Union[str, "PendingPayload", object]  # noqa: F401
@@ -265,6 +270,26 @@ class SenderQueue(object):
         with self._not_full:
             self._closing = True
             self._not_full.notify_all()
+
+    def interrupt(self):
+        # type: () -> None
+        """Wake a get() blocked on an empty queue immediately, without sealing it.
+
+        Puts Pause at the front, bypassing the size limit like put(Stop)
+        does. Unlike close()/put(Stop), the queue stays usable afterward.
+        """
+        with self._not_empty:
+            self._deque.appendleft(Pause)
+            self._unfinished_tasks += 1
+            self._not_empty.notify()
+
+    def discard_leading_pause(self):
+        # type: () -> None
+        """Remove a Pause left at the front if get() never reached it. No-op otherwise."""
+        with self._not_empty:
+            if self._deque and self._deque[0] is Pause:
+                self._deque.popleft()
+                self._finish_task_locked()
 
     def requeue_front(self, item):
         # type: (QueuedItem) -> None
