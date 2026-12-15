@@ -639,6 +639,28 @@ class TestDogStatsd(unittest.TestCase):
         finally:
             statsd.stop()
 
+    def test_aggregate_string_enum_with_its_value(self):
+        enum = pytest.importorskip("enum")
+
+        class Metric(str, enum.Enum):
+            UPDATE = "model.update"
+
+        statsd = DogStatsd(
+            disable_aggregation=False,
+            disable_telemetry=True,
+            origin_detection_enabled=False,
+            flush_interval=10000,
+        )
+        statsd.socket = FakeSocket()
+        try:
+            statsd.increment(Metric.UPDATE)
+            statsd.increment(Metric.UPDATE.value)
+            statsd.flush_aggregated_metrics()
+            self.assertEqual("model.update:2|c\n", statsd.socket.recv(no_wait=True))
+            self.assertIsNone(statsd.socket.recv(no_wait=True))
+        finally:
+            statsd.stop()
+
     def test_pipe_in_tags(self):
         self.statsd.gauge('gt', 123.4, tags=['pipe|in:tag', 'red'])
         self.assert_equal_telemetry('gt:123.4|g|#pipe_in:tag,red\n', self.recv(2))
@@ -868,6 +890,15 @@ class TestDogStatsd(unittest.TestCase):
                 bytes_sent=utf8_len(check),
             ),
         )
+
+    def test_service_check_string_enum_name(self):
+        enum = pytest.importorskip("enum")
+
+        class Check(str, enum.Enum):
+            READY = "service.ready"
+
+        self.statsd.service_check(Check.READY, self.statsd.OK)
+        self.assert_equal_telemetry("_sc|service.ready|0\n", self.recv(2), metrics=0, service_checks=1)
 
     def test_service_check_constant_tags(self):
         self.statsd.constant_tags = ['bar:baz', 'foo']

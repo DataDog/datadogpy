@@ -69,7 +69,7 @@ class Aggregator(object):
     def get_context(self, name, tags, cardinality=None):
         # type: (str, Optional[List[str]], Optional[str]) -> Any
         tags_str = u",".join(tags) if tags is not None else ""
-        context = u"{}:{}".format(name, tags_str)
+        context = u":".join((name, tags_str))
         # Metrics submitted with the same name and tags but different
         # cardinalities must not be aggregated together, otherwise they would
         # all be re-emitted with the cardinality of whichever call created the
