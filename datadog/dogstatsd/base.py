@@ -295,6 +295,7 @@ def pre_fork():
     """Prepare all client instances for a process fork.
 
     If SUPPORTS_FORKING is true, this will be called automatically before os.fork().
+    See DogStatsd.pre_fork() for what this can still block on.
     """
     for c in _instances:
         c.pre_fork()
@@ -2751,6 +2752,12 @@ class DogStatsd(object):
         the queue is simply paused and handed to post_fork_parent(), which
         resumes it with a fresh thread. post_fork_child() does not resume
         it -- a forked child starts with an empty queue.
+
+        This can still block on one thing: a send/connect already in
+        progress when pre_fork() is called cannot be interrupted, so the
+        fork waits for it to return. Bounded by socket_timeout -- negligible
+        at its default (0), but up to socket_timeout, or forever if it is
+        None.
 
         The client should not be used from this point until
         state is restored by calling post_fork_parent() or
