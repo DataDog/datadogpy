@@ -3219,9 +3219,9 @@ async def print_foo():
         pending_queue.task_done(got)
         self.assertIs(pending_queue.join(0), True)
 
-    def test_queue_discard_leading_pause(self):
+    def test_queue_discard_pause(self):
         # Pause can be left unconsumed at the front (PAUSING exits without
-        # calling get() again); discard_leading_pause() must clear it.
+        # calling get() again); discard_pause() must clear it.
         pending_queue = SenderQueue(
             maxsize=0,
             expiry_seconds=100.0,
@@ -3231,14 +3231,75 @@ async def print_foo():
         pending_queue.put(PendingPayload("real.payload\n", sender_queue_clock()))
         pending_queue.interrupt()
 
-        pending_queue.discard_leading_pause()
+        pending_queue.discard_pause()
         got = pending_queue.get()
-        self.assertIsNot(got, Pause, "discard_leading_pause() should have removed it")
+        self.assertIsNot(got, Pause, "discard_pause() should have removed it")
         self.assertEqual(payload_text(got), "real.payload\n")
         pending_queue.task_done(got)
         self.assertIs(pending_queue.join(0), True)
 
-        pending_queue.discard_leading_pause()  # no-op: nothing left to discard
+        pending_queue.discard_pause()  # no-op: nothing left to discard
+
+    def test_queue_discard_pause_finds_it_behind_a_requeued_item(self):
+        # Regression: interrupt() and requeue_front() both insert at the
+        # front. If a payload is in flight (already handed out by get(),
+        # so the deque is momentarily empty) when interrupt() runs, Pause
+        # lands alone at the front -- then the failed send's requeue_front()
+        # for that same payload lands *it* at the front instead, pushing
+        # Pause one back. A resumed sender thread must still not be able to
+        # dequeue that Pause and mistake it for its own stop request, or it
+        # would shut itself down after just one payload and silently abandon
+        # everything queued behind it.
+        pending_queue = SenderQueue(
+            maxsize=0,
+            expiry_seconds=100.0,
+            on_drop_queue_full=lambda item: self.fail("unexpected full drop"),
+            on_drop_expired=lambda item: self.fail("unexpected expiry drop"),
+        )
+        payload = PendingPayload("in-flight.payload\n", sender_queue_clock())
+        pending_queue.put(payload)
+        got = pending_queue.get()  # now in flight; deque is empty
+        self.assertIs(got, payload)
+
+        pending_queue.interrupt()  # Pause lands alone at the front
+        pending_queue.requeue_front(got)  # the failed send puts it back ahead of Pause
+        self.assertIsNot(
+            list(pending_queue._deque)[0], Pause, "setup should have landed Pause behind the payload"
+        )
+
+        pending_queue.discard_pause()
+
+        # First get() returns the real payload, same as before the race;
+        # the bug this guards against only shows up on the *next* one --
+        # a resumed sender thread would dequeue the stale Pause there and
+        # shut itself down after delivering just this one payload.
+        got_again = pending_queue.get()
+        self.assertIsNot(got_again, Pause)
+        self.assertEqual(payload_text(got_again), "in-flight.payload\n")
+        pending_queue.task_done(got_again)
+        self.assertIs(pending_queue.join(0), True, "a stale Pause must not be left unaccounted for")
+
+        pending_queue.put(PendingPayload("after.payload\n", sender_queue_clock()))
+        got_after = pending_queue.get()
+        self.assertIsNot(got_after, Pause, "a resumed sender thread must not see the stale Pause")
+        self.assertEqual(payload_text(got_after), "after.payload\n")
+        pending_queue.task_done(got_after)
+
+    def test_queue_make_room_never_evicts_pause(self):
+        # Defence in depth: on_drop_queue_full()/on_drop_expired() expect a
+        # real payload (they call payload_text() on it), not a bare
+        # sentinel -- _make_room_locked() must never hand them Pause, even
+        # if one were still in the queue when it runs.
+        pending_queue = SenderQueue(
+            maxsize=1,
+            expiry_seconds=100.0,
+            on_drop_queue_full=lambda item: self.fail("must not try to drop Pause"),
+            on_drop_expired=lambda item: self.fail("must not try to drop Pause"),
+        )
+        pending_queue.interrupt()  # Pause alone at the front, at capacity
+
+        pending_queue.put(PendingPayload("new\n", sender_queue_clock()))
+        self.assertIs(list(pending_queue._deque)[0], Pause, "Pause must not have been evicted")
 
     def test_queue_join_timeout_returns_as_soon_as_the_queue_drains(self):
         # A generous timeout must not be waited out: join() returns as soon as

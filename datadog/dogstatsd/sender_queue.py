@@ -157,11 +157,14 @@ class SenderQueue(object):
         """Drop the oldest entry, plus any further expired entries at the front.
 
         Called with self._lock already held, and only when the queue is at
-        capacity. Never touches the Stop sentinel: by the time it's queued,
-        nothing else is ever put on the queue again, so it can only ever be
-        the newest entry, never the one being evicted here.
+        capacity. Never touches Stop or Pause: on_drop_queue_full()/
+        on_drop_expired() expect a real payload, not a sentinel, and Stop in
+        particular can only ever be the newest entry once queued, never the
+        one being evicted here. (Pause is always discarded, see
+        discard_pause(), before the queue is reachable from put() again --
+        this is defence in depth should that invariant ever slip.)
         """
-        if not self._deque or self._deque[0] is Stop:
+        if not self._deque or self._deque[0] is Stop or self._deque[0] is Pause:
             return
 
         now = monotonic()
@@ -283,13 +286,22 @@ class SenderQueue(object):
             self._unfinished_tasks += 1
             self._not_empty.notify()
 
-    def discard_leading_pause(self):
+    def discard_pause(self):
         # type: () -> None
-        """Remove a Pause left at the front if get() never reached it. No-op otherwise."""
+        """Remove a leftover Pause sentinel from the queue. No-op if there isn't one.
+
+        Not necessarily at the front: it races requeue_front() for whatever
+        item get() currently has out when interrupt() is called, which can
+        land it one position back instead. Scans rather than only checking
+        the front, so a resumed sender thread can never dequeue a stale
+        Pause and mistake it for its own stop request.
+        """
         with self._not_empty:
-            if self._deque and self._deque[0] is Pause:
-                self._deque.popleft()
-                self._finish_task_locked()
+            try:
+                self._deque.remove(Pause)
+            except ValueError:
+                return
+            self._finish_task_locked()
 
     def requeue_front(self, item):
         # type: (QueuedItem) -> None

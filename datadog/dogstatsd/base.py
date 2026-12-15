@@ -2610,7 +2610,7 @@ class DogStatsd(object):
 
         active_sender.queue.interrupt()
         active_sender.thread.join()
-        active_sender.queue.discard_leading_pause()
+        active_sender.queue.discard_pause()
         return active_sender.queue
 
     def _sender_main_loop(self, pending_queue):
