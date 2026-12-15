@@ -3472,6 +3472,84 @@ async def print_foo():
         self.assertIs(statsd.stop(), True)
         self.assertEqual("stop.buffered:1|g\n", fake_socket.recv(no_wait=True))
 
+    def test_stop_actually_stops_the_background_flush_thread(self):
+        statsd = DogStatsd(
+            disable_background_sender=True,
+            disable_buffering=False,
+            flush_interval=10,
+            telemetry_min_flush_interval=0,
+        )
+        statsd.socket = FakeSocket()
+
+        flush_thread = statsd._flush_thread
+        self.assertIsNotNone(flush_thread, "flush thread should be running before stop()")
+        self.assertTrue(flush_thread.is_alive())
+
+        self.assertIs(statsd.stop(), True)
+
+        flush_thread.join(timeout=2.0)
+        self.assertFalse(
+            flush_thread.is_alive(),
+            "background flush thread is still running after stop()",
+        )
+        self.assertIsNone(
+            statsd._flush_thread,
+            "stop() should have cleared _flush_thread once the thread was stopped",
+        )
+
+    def test_stop_actually_stops_the_background_flush_thread_with_aggregation(self):
+        # Same as test_stop_actually_stops_the_background_flush_thread, but
+        # the flush thread is kept alive by aggregation being enabled
+        # (buffering stays disabled/default), not by buffering. stop() must
+        # tear the thread down in this case too.
+        statsd = DogStatsd(
+            disable_background_sender=True,
+            disable_aggregation=False,
+            flush_interval=10,
+            telemetry_min_flush_interval=0,
+        )
+        statsd.socket = FakeSocket()
+
+        flush_thread = statsd._flush_thread
+        self.assertIsNotNone(flush_thread, "flush thread should be running before stop()")
+        self.assertTrue(flush_thread.is_alive())
+
+        statsd.increment("stop.aggregated")
+
+        self.assertIs(statsd.stop(), True)
+
+        flush_thread.join(timeout=2.0)
+        self.assertFalse(
+            flush_thread.is_alive(),
+            "background flush thread is still running after stop()",
+        )
+        self.assertIsNone(
+            statsd._flush_thread,
+            "stop() should have cleared _flush_thread once the thread was stopped",
+        )
+
+    def test_stop_actually_stops_the_background_sender_thread(self):
+        # Companion to the two flush-thread tests above: stop() must also
+        # tear down the background sender thread, not just the flush thread.
+        statsd = DogStatsd(disable_background_sender=False, disable_telemetry=True)
+        statsd.socket = FakeSocket()
+
+        sender_thread = statsd._sender_thread
+        self.assertIsNotNone(sender_thread, "sender thread should be running before stop()")
+        self.assertTrue(sender_thread.is_alive())
+
+        self.assertIs(statsd.stop(), True)
+
+        sender_thread.join(timeout=2.0)
+        self.assertFalse(
+            sender_thread.is_alive(),
+            "background sender thread is still running after stop()",
+        )
+        self.assertIsNone(
+            statsd._sender_thread,
+            "stop() should have cleared _sender_thread once the thread was stopped",
+        )
+
     def test_stop_final_flush_always_attempts_both_buffers_once_started(self):
         # The deadline is checked once, before the buffered flush starts --
         # not between its two packets -- so once started, both are always
@@ -5006,6 +5084,50 @@ async def print_foo():
             self.assertIs(statsd._sender_state, SenderState.ABORTED)
             self.assertIs(statsd.stop(1.0), False)
             self.assertGreaterEqual(statsd.packets_dropped_writer, 1)
+
+    def test_stop_cleans_up_periodic_work_after_background_abort(self):
+        # Regression for a Copilot review comment on PR #1028: ABORTED is
+        # terminal until enable_background_sender() runs again, so
+        # disable_background_sender() returns False on every stop() call
+        # from here on, not just the first. stop()'s early return on failure
+        # used to skip disabling buffering/aggregation and stopping the
+        # periodic flush thread -- meaning once the sender aborted, no
+        # amount of calling stop() again would ever stop that thread. Once
+        # the sender has aborted it is safe to clean those up right away: the
+        # sender thread has already exited and holds no locks (unlike the
+        # still-draining case, where touching the flush thread could hang
+        # behind the sender's socket lock).
+        statsd = self._unreachable_retrying_client()
+        statsd.gauge_with_timestamp("timestamped.metric", 1, timestamp=int(time.time()))
+        time.sleep(0.1)  # let the sender pick it up and start retrying
+
+        # Start the periodic flush thread independently of the pending,
+        # retrying payload above (which was reported before this, while
+        # aggregation was still disabled, so it went straight to the sender
+        # queue rather than through the aggregator).
+        statsd.enable_aggregation(flush_interval=10)
+        flush_thread = statsd._flush_thread
+        self.assertIsNotNone(flush_thread, "flush thread should be running")
+        self.assertTrue(flush_thread.is_alive())
+
+        with patch("datadog.dogstatsd.base.SENDER_UNBOUNDED_STOP_GRACE_SECONDS", 0.3), \
+                patch("datadog.dogstatsd.base.SENDER_STOP_RETRY_INTERVAL", 0.05):
+            self.assertIs(self._call_bounded(statsd.stop, (0.05,), limit=5.0), False)
+
+            deadline = time.time() + 5.0
+            while statsd._sender_thread is not None and time.time() < deadline:
+                time.sleep(0.02)
+            self.assertIsNone(statsd._sender_thread, "sender should eventually exit after abort")
+            self.assertIs(statsd._sender_state, SenderState.ABORTED)
+
+            # The very first stop() call to observe ABORTED must clean up
+            # the flush thread immediately -- not defer it to some later
+            # call, since every later call hits this same branch too.
+            self.assertIs(statsd.stop(1.0), False)
+
+        flush_thread.join(timeout=2.0)
+        self.assertFalse(flush_thread.is_alive(), "periodic flush thread should have been stopped")
+        self.assertIsNone(statsd._flush_thread)
 
     def test_pre_fork_is_bounded_with_a_stuck_timestamped_payload(self):
         # Same starvation, reached through pre_fork() -- which matters more:
