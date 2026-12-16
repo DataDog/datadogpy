@@ -5321,6 +5321,111 @@ async def print_foo():
         finally:
             statsd.stop(1.0)
 
+    def test_pre_fork_strands_a_timed_out_drains_backlog(self):
+        # disable_background_sender(0) returns right away (join(0) doesn't
+        # wait) leaving a live sender in DRAINING, already-expired deadline,
+        # queue still holding the stuck payload. pre_fork() must leave that
+        # alone rather than overwrite it with PAUSING, or the payload is
+        # lost with no drop counted.
+        statsd = self._unreachable_retrying_client()
+        statsd.gauge_with_timestamp("stuck.timestamped", 1, timestamp=int(time.time()))
+        time.sleep(0.15)  # let it fail once and settle into RETRYING
+
+        self.assertIs(statsd.disable_background_sender(0), False)
+        self.assertIs(statsd._sender_state, SenderState.DRAINING)
+        self.assertIsNotNone(statsd._active_sender, "the sender thread must still be running")
+
+        statsd.pre_fork()
+        statsd.post_fork_parent()
+
+        # Resolves on the sender thread's own schedule, not synchronously
+        # inside pre_fork()/post_fork_parent() -- bounded wait, not a check.
+        deadline = time.time() + 5.0
+        while statsd._active_sender is not None and time.time() < deadline:
+            time.sleep(0.02)
+
+        self.assertIsNone(statsd._active_sender, "the already-in-progress drain must still finish")
+        self.assertEqual(
+            statsd.packets_dropped_writer, 1,
+            "the stuck payload must be abandoned and counted as a writer drop, not silently lost",
+        )
+        self.assertIs(statsd.wait_for_pending(), True)
+
+    def test_fork_during_an_abandoning_drain_crashes_the_sender_on_pause(self):
+        # Same root cause, second outcome: if the sender has *already*
+        # decided to abandon (deadline in the past) right as pre_fork()
+        # races in, pre_fork() must not interrupt() that queue -- Pause
+        # has no special case in abandon_all() (unlike Stop), so handing
+        # it to the drop callback raises AttributeError, crashing the
+        # thread and stranding a dead _active_sender behind it.
+        statsd = self._unreachable_retrying_client()
+        statsd.gauge_with_timestamp("stuck.timestamped", 1, timestamp=int(time.time()))
+        time.sleep(0.15)
+
+        self.assertIs(statsd.disable_background_sender(0), False)
+        self.assertIs(statsd._sender_state, SenderState.DRAINING)
+
+        # Gate the sender right before it abandons the queue until
+        # pre_fork() has had a chance to interrupt() it. A fix that leaves
+        # this queue alone never trips interrupted, so don't assert on it.
+        about_to_abandon = threading.Event()
+        release_abandon = threading.Event()
+        real_abandon_all = SenderQueue.abandon_all
+
+        def gated_abandon_all(queue, on_drop):
+            about_to_abandon.set()
+            release_abandon.wait(5.0)
+            return real_abandon_all(queue, on_drop)
+
+        interrupted = threading.Event()
+        real_interrupt = SenderQueue.interrupt
+
+        def tracking_interrupt(queue):
+            result = real_interrupt(queue)
+            interrupted.set()
+            return result
+
+        errors = []
+        old_excepthook = threading.excepthook
+        threading.excepthook = lambda args: errors.append(args.exc_value)
+        try:
+            with patch.object(SenderQueue, "abandon_all", gated_abandon_all), \
+                    patch.object(SenderQueue, "interrupt", tracking_interrupt):
+                self.assertTrue(
+                    about_to_abandon.wait(5.0), "sender never reached its abandon decision"
+                )
+
+                pre_fork_thread = threading.Thread(target=self._call_bounded, args=(statsd.pre_fork, ()))
+                pre_fork_thread.daemon = True
+                pre_fork_thread.start()
+                interrupted.wait(1.0)
+                release_abandon.set()
+                pre_fork_thread.join(5.0)
+                self.assertFalse(pre_fork_thread.is_alive(), "pre_fork() did not return")
+        finally:
+            threading.excepthook = old_excepthook
+
+        self.assertEqual(errors, [], "abandoning the drain must not raise, fork or no fork")
+
+        deadline = time.time() + 5.0
+        while statsd._active_sender is not None and time.time() < deadline:
+            time.sleep(0.02)
+
+        self.assertIsNone(statsd._active_sender, "the sender thread must exit cleanly, not be left crashed")
+        self.assertEqual(
+            statsd.packets_dropped_writer, 1,
+            "the abandoned payload must still be counted as a writer drop",
+        )
+
+        # A clean exit means _start_sender_thread() is free to replace it.
+        statsd._sender_enabled = True
+        statsd._start_sender_thread()
+        self.assertIsNotNone(statsd._sender_thread)
+        self.assertTrue(statsd._sender_thread.is_alive())
+        # No stop()/cleanup: pre_fork() above left _config_lock acquired on
+        # a worker thread that has since exited, so nothing can release it;
+        # this instance is deliberately abandoned, as elsewhere in this file.
+
     def test_stop_interrupts_a_long_retry_backoff_instead_of_waiting_it_out(self):
         # The backoff cap is a full minute. A plain time.sleep() would make
         # stop() wait out however much of it is left; the DRAINING transition

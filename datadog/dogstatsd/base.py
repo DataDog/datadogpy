@@ -2594,18 +2594,29 @@ class DogStatsd(object):
 
         Called only from pre_fork(). Unlike _stop_sender_thread(), nothing
         queued is dropped or counted as a writer drop: the queue is returned
-        for post_fork_parent() to resume with a fresh thread. Bounded by
-        PAUSING (see _sender_main_loop) rather than a grace period, except
-        for a single in-flight blocking socket call, same as everywhere else.
+        for post_fork_parent() to resume with a fresh thread.
 
-        Returns the queue to resume, or None if no sender thread was running.
+        A sender already DRAINING -- an explicit stop()/
+        disable_background_sender() in progress -- is left alone instead of
+        overwritten: that was the first instruction. Waits for that drain
+        to finish on its own deadline and returns None: nothing to resume,
+        since the application already asked the sender to stop.
+
+        Returns the queue to resume, or None if there was no sender to
+        pause, or it was already draining towards an explicit stop.
         """
         with self._sender_condition:
             active_sender = self._active_sender
             if active_sender is None:
                 return None
-            self._sender_stop_deadline = None
-            self._set_sender_state_locked(SenderState.PAUSING)
+            draining = self._sender_state == SenderState.DRAINING
+            if not draining:
+                self._sender_stop_deadline = None
+                self._set_sender_state_locked(SenderState.PAUSING)
+
+        if draining:
+            active_sender.thread.join()
+            return None
 
         active_sender.queue.interrupt()
         active_sender.thread.join()
@@ -2751,13 +2762,15 @@ class DogStatsd(object):
         payload stuck retrying a connection failure (socket_connect_retry):
         the queue is simply paused and handed to post_fork_parent(), which
         resumes it with a fresh thread. post_fork_child() does not resume
-        it -- a forked child starts with an empty queue.
+        it -- a forked child starts with an empty queue. A sender already
+        draining from an explicit stop()/disable_background_sender() call
+        is left to finish that on its own instead of being paused.
 
-        This can still block on one thing: a send/connect already in
-        progress when pre_fork() is called cannot be interrupted, so the
-        fork waits for it to return. Bounded by socket_timeout -- negligible
-        at its default (0), but up to socket_timeout, or forever if it is
-        None.
+        Can still block: on a send/connect already in progress (bounded by
+        socket_timeout -- negligible at its default of 0, unbounded if
+        None), and on an already-draining sender's own deadline (whatever
+        the application's stop()/disable_background_sender() call chose,
+        including unbounded).
 
         The client should not be used from this point until
         state is restored by calling post_fork_parent() or
