@@ -11,8 +11,15 @@ if sys.version_info[:2] >= (3, 5):
     from typing import Callable, Dict, Optional, Union  # noqa: F401
 
 
-# Sentinel telling the background sender thread to shut down.
+# Sentinel telling the background sender thread to shut down for good.
 Stop = object()
+
+# Sentinel telling the background sender thread to stop right now, for a
+# fork, without draining or sealing the queue (see interrupt()): unlike
+# Stop, the same queue can still be used afterward by a later sender thread.
+# Never actually enters the deque -- see interrupt() -- so get() is the only
+# place this identity is matched against.
+Pause = object()
 
 # What the queue can hold. A payload is either a bare string (timestamped, no
 # expiry state needed) or a PendingPayload (subject to expiry); Stop is the
@@ -126,6 +133,13 @@ class SenderQueue(object):
         # admitted again.
         self._sealed = False
 
+        # Set by interrupt(), cleared by the next get() (or by clear_pause()
+        # if that get() never comes -- see both). Deliberately not a deque
+        # entry: Pause is a control signal, not a payload, so it must not
+        # compete with real ones for maxsize, or ride along with one via
+        # requeue_front()'s own capacity check.
+        self._pause_requested = False
+
         # The items currently handed out by get() and not yet finished via
         # requeue_front() or task_done(), keyed by id(item). SenderQueue is
         # single-consumer by design (one background sender thread), so this
@@ -152,9 +166,10 @@ class SenderQueue(object):
         """Drop the oldest entry, plus any further expired entries at the front.
 
         Called with self._lock already held, and only when the queue is at
-        capacity. Never touches the Stop sentinel: by the time it's queued,
-        nothing else is ever put on the queue again, so it can only ever be
-        the newest entry, never the one being evicted here.
+        capacity. Never touches Stop: on_drop_queue_full()/on_drop_expired()
+        expect a real payload, not a sentinel, and Stop can only ever be the
+        newest entry once queued, never the one being evicted here. (Pause
+        is never in the deque at all -- see interrupt().)
         """
         if not self._deque or self._deque[0] is Stop:
             return
@@ -266,6 +281,33 @@ class SenderQueue(object):
             self._closing = True
             self._not_full.notify_all()
 
+    def interrupt(self):
+        # type: () -> None
+        """Wake a get() blocked on an empty queue immediately, without sealing it.
+
+        Sets a one-shot pause request instead of putting Pause on the
+        deque: a real payload already waiting (or mid-retry via
+        requeue_front()) must not lose its slot, or capacity, to a control
+        signal that isn't actual queued work. get() checks this ahead of
+        the deque either way, so it still wakes/jumps the queue the same
+        as before.
+        """
+        with self._not_empty:
+            self._pause_requested = True
+            self._not_empty.notify()
+
+    def clear_pause(self):
+        # type: () -> None
+        """Cancel a pause request that no get() ever consumed. No-op otherwise.
+
+        _sender_main_loop can notice SenderState.PAUSING and exit without
+        calling get() again; a resumed sender thread must not have its own
+        first get() immediately hand it a pause request left over from
+        before.
+        """
+        with self._not_empty:
+            self._pause_requested = False
+
     def requeue_front(self, item):
         # type: (QueuedItem) -> None
         """Put an in-flight payload back at the front after a failed send attempt.
@@ -308,11 +350,19 @@ class SenderQueue(object):
 
     def get(self):
         # type: () -> QueuedItemOrStop
-        """Block for the next payload, silently dropping expired entries along the way."""
+        """Block for the next payload, silently dropping expired entries along the way.
+
+        Also returns Pause, ahead of anything actually queued, if
+        interrupt() has set a pause request -- see its own docstring for
+        why that is a flag checked here rather than a deque entry.
+        """
         while True:
             with self._not_empty:
-                while not self._deque:
+                while not self._deque and not self._pause_requested:
                     self._not_empty.wait()
+                if self._pause_requested:
+                    self._pause_requested = False
+                    return Pause
                 item = self._deque.popleft()
                 # A slot just opened up: wake one thread blocked in put()'s
                 # wait-for-room loop, if any (harmless no-op otherwise).

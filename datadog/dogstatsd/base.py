@@ -48,6 +48,7 @@ from datadog.dogstatsd.container import Cgroup
 from datadog.dogstatsd.sender_queue import (
     SenderQueue,
     PendingPayload,
+    Pause,
     Stop,
     payload_text,
 )
@@ -191,9 +192,10 @@ MIN_SEND_BUFFER_SIZE = 32 * 1024
 # regardless of socket_connect_retry.
 SENDER_RETRY_INITIAL_BACKOFF = 0.025
 SENDER_RETRY_MAX_BACKOFF = 60.0
-# How long an *unbounded* shutdown (pre_fork(), or stop()/wait_for_pending()
-# called with timeout=None) still waits for a payload stuck in the retry
-# loop above to resolve, before giving up on it.
+# How long an *unbounded* shutdown (stop()/wait_for_pending() called with
+# timeout=None) still waits for a payload stuck in the retry loop above to
+# resolve, before giving up on it. Not used by pre_fork() (see
+# _pause_sender_thread_for_fork()).
 SENDER_UNBOUNDED_STOP_GRACE_SECONDS = SENDER_RETRY_MAX_BACKOFF
 # How often the sender retries a connection once a shutdown has been
 # requested but its deadline (the caller's own timeout, or the grace period
@@ -265,6 +267,10 @@ class SenderState(object):
     RETRYING = "retrying"
     DRAINING = "draining"
     ABORTED = "aborted"
+    # Set by _pause_sender_thread_for_fork(): stop now, without draining or
+    # abandoning anything -- the queue is resumed by a new thread after the
+    # fork, not finished off by this one.
+    PAUSING = "pausing"
 
 
 class _ActiveSender(object):
@@ -289,6 +295,7 @@ def pre_fork():
     """Prepare all client instances for a process fork.
 
     If SUPPORTS_FORKING is true, this will be called automatically before os.fork().
+    See DogStatsd.pre_fork() for what this can still block on.
     """
     for c in _instances:
         c.pre_fork()
@@ -703,8 +710,6 @@ class DogStatsd(object):
         self._flush_thread = None  # type: Optional[threading.Thread]
         self._flush_thread_stop = threading.Event()
         self.aggregator = Aggregator(max_metric_samples_per_context, self.cardinality)
-        # Indicates if the process is about to fork, so we shouldn't start any new threads yet.
-        self._forking = False
 
         if not self._disable_buffering:
             self._send = self._send_to_buffer
@@ -729,6 +734,8 @@ class DogStatsd(object):
         # pending payloads. Meaningful only while state is DRAINING.
         self._sender_stop_deadline = None  # type: Optional[float]
         self._sender_enabled = False
+        # Set by pre_fork(), consumed by post_fork_parent()/post_fork_child().
+        self._paused_sender_queue = None  # type: Optional[SenderQueue]
 
         if not disable_background_sender:
             self.enable_background_sender(
@@ -968,9 +975,6 @@ class DogStatsd(object):
                 log.debug(
                     "the set flush interval is less then the minimum"
                 )
-            return
-
-        if self._forking:
             return
 
         if self._flush_thread is not None:
@@ -2491,9 +2495,9 @@ class DogStatsd(object):
             self._sender_state = state
             self._sender_condition.notify_all()
 
-    def _start_sender_thread(self, quiet=False):
-        # type: (bool) -> None
-        if not self._sender_enabled or self._forking:
+    def _start_sender_thread(self, quiet=False, resume_queue=None):
+        # type: (bool, Optional[SenderQueue]) -> None
+        if not self._sender_enabled:
             return
 
         with self._sender_condition:
@@ -2503,7 +2507,9 @@ class DogStatsd(object):
             self._sender_stop_deadline = None
             self._set_sender_state_locked(SenderState.RUNNING)
 
-            queue = SenderQueue(
+            # resume_queue: post_fork_parent() picking up where pre_fork()
+            # left off, instead of starting empty.
+            queue = resume_queue if resume_queue is not None else SenderQueue(
                 self._sender_queue_size,
                 self._sender_queue_expiry_seconds,
                 self._account_dropped_queue_full,
@@ -2530,9 +2536,10 @@ class DogStatsd(object):
         # _sender_main_loop): a bounded caller's own timeout IS that
         # deadline, so the sender keeps retrying for close to as long as the
         # caller asked instead of giving up the instant a shutdown is
-        # requested. An unbounded caller (timeout=None, e.g. pre_fork()) gets
-        # a bounded grace period instead, so it can't hang forever on a
-        # payload that can genuinely never succeed.
+        # requested. An unbounded caller (timeout=None) gets a bounded grace
+        # period instead, so it can't hang forever on a payload that can
+        # genuinely never succeed. Not used by pre_fork(): see
+        # _pause_sender_thread_for_fork(), which never drains or abandons.
         grace = SENDER_UNBOUNDED_STOP_GRACE_SECONDS if timeout is None else timeout
         stop_deadline = monotonic() + grace
 
@@ -2581,6 +2588,44 @@ class DogStatsd(object):
                 self._sender_stop_deadline = None
                 self._set_sender_state_locked(final_state)
 
+    def _pause_sender_thread_for_fork(self):
+        # type: () -> Optional[SenderQueue]
+        """Stop the sender thread for a fork without draining or abandoning its queue.
+
+        Called only from pre_fork(). Unlike _stop_sender_thread(), nothing
+        queued is dropped or counted as a writer drop: the queue is returned
+        for post_fork_parent() to resume with a fresh thread.
+
+        A sender already DRAINING -- an explicit stop()/
+        disable_background_sender() in progress -- is left alone instead of
+        overwritten: that was the first instruction. Waits for that drain
+        to finish on its own deadline and returns None: nothing to resume,
+        since the application already asked the sender to stop.
+
+        Returns the queue to resume, or None if there was no sender to
+        pause, or it was already draining towards an explicit stop.
+        """
+        with self._sender_condition:
+            active_sender = self._active_sender
+            if active_sender is None:
+                return None
+            draining = self._sender_state == SenderState.DRAINING
+            if not draining:
+                # Before PAUSING notifies the retry-waiter: it never
+                # rechecks state after waking, so without this it can
+                # dequeue and resend before ever seeing Pause.
+                active_sender.queue.interrupt()
+                self._sender_stop_deadline = None
+                self._set_sender_state_locked(SenderState.PAUSING)
+
+        if draining:
+            active_sender.thread.join()
+            return None
+
+        active_sender.thread.join()
+        active_sender.queue.clear_pause()
+        return active_sender.queue
+
     def _sender_main_loop(self, pending_queue):
         # type: (SenderQueue) -> None
         backoff = SENDER_RETRY_INITIAL_BACKOFF
@@ -2588,6 +2633,13 @@ class DogStatsd(object):
             item = pending_queue.get()
             if item is Stop:
                 pending_queue.task_done(item)
+                self._finalize_sender_exit(pending_queue, SenderState.STOPPED)
+                return
+            if item is Pause:
+                # A fork pause request, not a real payload (it was never
+                # even on the queue, see SenderQueue.interrupt()): nothing
+                # to task_done() here, and everything else in the queue is
+                # untouched for whoever resumes it.
                 self._finalize_sender_exit(pending_queue, SenderState.STOPPED)
                 return
 
@@ -2604,6 +2656,7 @@ class DogStatsd(object):
                 pending_queue.requeue_front(item)  # type: ignore[arg-type]
 
                 abandon = False
+                paused = False
                 delay = 0.0
                 with self._sender_condition:
                     state = self._sender_state
@@ -2623,15 +2676,22 @@ class DogStatsd(object):
                             delay = SENDER_STOP_RETRY_INTERVAL if remaining is None else min(
                                 SENDER_STOP_RETRY_INTERVAL, remaining
                             )
+                    elif state == SenderState.PAUSING:
+                        # Already requeued above; nothing to drain or abandon.
+                        paused = True
                     else:
                         # STOPPED/ABORTED with a live sender should be rare;
                         # don't spin.
                         delay = SENDER_STOP_RETRY_INTERVAL
 
-                    if not abandon and delay > 0:
+                    if not abandon and not paused and delay > 0:
                         # Check state and wait under the same lock so a
-                        # DRAINING notification cannot be missed.
+                        # DRAINING/PAUSING notification cannot be missed.
                         self._sender_condition.wait(delay)
+
+                if paused:
+                    self._finalize_sender_exit(pending_queue, SenderState.STOPPED)
+                    return
 
                 if abandon:
                     # Deadline reached while draining: account and finish every
@@ -2702,10 +2762,19 @@ class DogStatsd(object):
 
         Flush any pending payloads and stop all background threads.
 
-        A payload stuck retrying a connection failure (socket_connect_retry)
-        is given up on -- and counted as a writer drop -- after a bounded
-        grace period (SENDER_UNBOUNDED_STOP_GRACE_SECONDS) rather than
-        blocking the fork indefinitely; that payload is not delivered.
+        Nothing queued for the background sender is dropped here, even a
+        payload stuck retrying a connection failure (socket_connect_retry):
+        the queue is simply paused and handed to post_fork_parent(), which
+        resumes it with a fresh thread. post_fork_child() does not resume
+        it -- a forked child starts with an empty queue. A sender already
+        draining from an explicit stop()/disable_background_sender() call
+        is left to finish that on its own instead of being paused.
+
+        Can still block: on a send/connect already in progress (bounded by
+        socket_timeout -- negligible at its default of 0, unbounded if
+        None), and on an already-draining sender's own deadline (whatever
+        the application's stop()/disable_background_sender() call chose,
+        including unbounded).
 
         The client should not be used from this point until
         state is restored by calling post_fork_parent() or
@@ -2720,19 +2789,25 @@ class DogStatsd(object):
 
         self._config_lock.acquire()
         self._stop_flush_thread()
-        self._stop_sender_thread()
+        self._paused_sender_queue = self._pause_sender_thread_for_fork()
 
     def post_fork_parent(self):
         # type: () -> None
         """Restore the client state after a fork in the parent process."""
         self._start_flush_thread(quiet=True)
-        self._start_sender_thread(quiet=True)
+        self._start_sender_thread(quiet=True, resume_queue=self._paused_sender_queue)
+        self._paused_sender_queue = None
         self._config_lock.release()
 
     def post_fork_child(self):
         # type: () -> None
         """Restore the client state after a fork in the child process."""
         self._config_lock.release()
+
+        # Belongs to the parent (post_fork_parent() resumes it); sending it
+        # here too would duplicate it. Left None so _start_sender_thread()
+        # below starts empty.
+        self._paused_sender_queue = None
 
         # Discard the locks that could have been locked at the time
         # when we forked. This may cause inconsistent internal state,
