@@ -2620,7 +2620,7 @@ class DogStatsd(object):
 
         active_sender.queue.interrupt()
         active_sender.thread.join()
-        active_sender.queue.discard_pause()
+        active_sender.queue.clear_pause()
         return active_sender.queue
 
     def _sender_main_loop(self, pending_queue):
@@ -2633,9 +2633,10 @@ class DogStatsd(object):
                 self._finalize_sender_exit(pending_queue, SenderState.STOPPED)
                 return
             if item is Pause:
-                # A fork pause request, not a real payload; leave the rest
-                # of the queue untouched for whoever resumes it.
-                pending_queue.task_done(item)
+                # A fork pause request, not a real payload (it was never
+                # even on the queue, see SenderQueue.interrupt()): nothing
+                # to task_done() here, and everything else in the queue is
+                # untouched for whoever resumes it.
                 self._finalize_sender_exit(pending_queue, SenderState.STOPPED)
                 return
 
