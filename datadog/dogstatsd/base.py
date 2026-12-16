@@ -2611,6 +2611,10 @@ class DogStatsd(object):
                 return None
             draining = self._sender_state == SenderState.DRAINING
             if not draining:
+                # Before PAUSING notifies the retry-waiter: it never
+                # rechecks state after waking, so without this it can
+                # dequeue and resend before ever seeing Pause.
+                active_sender.queue.interrupt()
                 self._sender_stop_deadline = None
                 self._set_sender_state_locked(SenderState.PAUSING)
 
@@ -2618,7 +2622,6 @@ class DogStatsd(object):
             active_sender.thread.join()
             return None
 
-        active_sender.queue.interrupt()
         active_sender.thread.join()
         active_sender.queue.clear_pause()
         return active_sender.queue

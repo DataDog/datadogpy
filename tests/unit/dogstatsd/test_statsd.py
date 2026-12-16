@@ -5404,6 +5404,58 @@ async def print_foo():
         # a worker thread that has since exited, so nothing can release it;
         # this instance is deliberately abandoned, as elsewhere in this file.
 
+    def test_fork_pause_can_race_a_retry_wakeup_into_a_second_send(self):
+        # Regression: publishing PAUSING before interrupt() wakes the
+        # retry-waiter too early -- it never rechecks state after waking,
+        # so without the pause request set yet, get() hands it the
+        # retrying payload again instead of Pause: a second send pre_fork()
+        # then has to wait out via thread.join().
+        statsd = self._unreachable_retrying_client()
+        statsd.gauge_with_timestamp("retrying.payload", 1, timestamp=int(time.time()))
+        time.sleep(0.15)  # let it fail once and settle into RETRYING
+
+        send_count = [0]
+        real_xmit = DogStatsd._xmit_packet_with_telemetry
+
+        def counting_xmit(self_statsd, packet, queue_mode=False):
+            send_count[0] += 1
+            return real_xmit(self_statsd, packet, queue_mode=queue_mode)
+
+        # Hold interrupt() back once reached, giving the (already woken)
+        # retry-waiter every chance to race ahead into another send.
+        real_interrupt = SenderQueue.interrupt
+        interrupt_called = threading.Event()
+        allow_interrupt = threading.Event()
+
+        def delayed_interrupt(queue):
+            interrupt_called.set()
+            allow_interrupt.wait(5.0)
+            return real_interrupt(queue)
+
+        # Captured before anything can race -- a fast raced send could
+        # already be done by the time interrupt_called fires.
+        baseline = send_count[0]
+        try:
+            with patch.object(DogStatsd, "_xmit_packet_with_telemetry", counting_xmit), \
+                    patch.object(SenderQueue, "interrupt", delayed_interrupt):
+                pre_fork_thread = threading.Thread(target=self._call_bounded, args=(statsd.pre_fork, ()))
+                pre_fork_thread.daemon = True
+                pre_fork_thread.start()
+
+                self.assertTrue(interrupt_called.wait(5.0), "pre_fork() never reached interrupt()")
+                time.sleep(0.3)  # give a raced-ahead retry-waiter time to resend
+
+                self.assertTrue(pre_fork_thread.is_alive(), "pre_fork() returned early")
+                self.assertEqual(
+                    send_count[0], baseline,
+                    "the retry-waiter must not resend the payload before the pause request is set",
+                )
+        finally:
+            allow_interrupt.set()
+
+        pre_fork_thread.join(5.0)
+        self.assertFalse(pre_fork_thread.is_alive(), "pre_fork() did not return")
+
     def test_stop_interrupts_a_long_retry_backoff_instead_of_waiting_it_out(self):
         # The backoff cap is a full minute. A plain time.sleep() would make
         # stop() wait out however much of it is left; the DRAINING transition
