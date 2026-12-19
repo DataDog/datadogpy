@@ -2765,6 +2765,37 @@ async def print_foo():
 
             payload = dogstatsd.socket.recv()
 
+    def _first_uds_batch(self, mode, max_buffer_len, metric_size):
+        dogstatsd = DogStatsd(
+            socket_path="fake" if mode == "initial" else None,
+            max_buffer_len=max_buffer_len,
+            disable_telemetry=True,
+        )
+        socket_sink = FakeSocket(socket_path="fake")
+        with patch.object(dogstatsd, "_get_uds_socket", return_value=socket_sink):
+            if mode != "initial":
+                with patch("datadog.statsd", dogstatsd):
+                    initialize(statsd_socket_path="fake", statsd_disable_aggregation=True)
+            first, second = "a" * metric_size, "b" * metric_size
+            with dogstatsd:
+                dogstatsd.increment(first)
+                dogstatsd.increment(second)
+        result = []
+        packet = socket_sink.recv(no_wait=True)
+        while packet is not None:
+            result.append([line.split(":", 1)[0] for line in packet.splitlines()])
+            packet = socket_sink.recv(no_wait=True)
+        return result
+
+    def test_first_uds_batch_uses_uds_payload_limit(self):
+        self.assertEqual(self._first_uds_batch("initial", 0, 800), [["a" * 800, "b" * 800]])
+
+    def test_first_batch_after_initialize_uses_uds_payload_limit(self):
+        self.assertEqual(self._first_uds_batch("reconfigured", 0, 800), [["a" * 800, "b" * 800]])
+
+    def test_first_batch_after_initialize_honors_custom_payload_limit(self):
+        self.assertEqual(self._first_uds_batch("reconfigured", 512, 300), [["a" * 300], ["b" * 300]])
+
     def test_default_max_uds_packet_size(self):
         dogstatsd = DogStatsd(
             disable_buffering=False,

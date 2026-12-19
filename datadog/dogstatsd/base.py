@@ -764,6 +764,13 @@ class DogStatsd(object):
         # type: (Optional[Text]) -> None
         with self._socket_lock:
             self._socket_path = path
+            if getattr(self, "_socket", None) is None:
+                self._max_payload_size = self._unconnected_payload_size()
+
+    def _unconnected_payload_size(self):
+        # type: () -> int
+        default = UDS_OPTIMAL_PAYLOAD_LENGTH if self.socket_path is not None else UDP_OPTIMAL_PAYLOAD_LENGTH
+        return self._max_buffer_len or default
 
     @property
     def socket(self):
@@ -792,8 +799,8 @@ class DogStatsd(object):
                 log.info("Unexpected socket provided with no support for getsockopt")
         self._socket_kind = None
         self._transport = "udp"
-        # When the socket is None, we use the UDP optimal payload length
-        self._max_payload_size = UDP_OPTIMAL_PAYLOAD_LENGTH
+        # Batching can start before the socket is connected.
+        self._max_payload_size = self._unconnected_payload_size()
 
     @property
     def telemetry_socket(self):
