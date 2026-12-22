@@ -115,7 +115,7 @@ class TestMaxSampleMetric(unittest.TestCase):
         metrics = s.flush()
         self.assertEqual(len(metrics), 3)
         for m in metrics:
-            self.assertAlmostEqual(m.rate, 3 / 5)
+            self.assertAlmostEqual(m.rate, 3.0 / 5)
 
     def test_flush_rate_reflects_bounded_reservoir_sampling(self):
         s = HistogramMetric(name="test", tags=[], max_metric_samples=2, rate=1.0, cardinality=None)
@@ -126,7 +126,7 @@ class TestMaxSampleMetric(unittest.TestCase):
         metrics = s.flush()
         self.assertEqual(len(metrics), 2)
         for m in metrics:
-            self.assertAlmostEqual(m.rate, 2 / 3)
+            self.assertAlmostEqual(m.rate, 2.0 / 3)
 
     def test_flush_rate_computed_inside_lock(self):
         """rate must be computed inside the lock so it is consistent with the returned samples.
@@ -162,7 +162,7 @@ class TestMaxSampleMetric(unittest.TestCase):
         # rate must reflect the state *after* the injection: 10/11.
         self.assertEqual(len(metrics), 10)
         for m in metrics:
-            self.assertAlmostEqual(m.rate, 10 / 11)
+            self.assertAlmostEqual(m.rate, 10.0 / 11)
 
 class TestMaxSampleMetricContexts(unittest.TestCase):
 
