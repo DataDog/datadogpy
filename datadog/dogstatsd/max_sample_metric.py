@@ -26,6 +26,7 @@ class MaxSampleMetric(object):
         self.data = [None] * max_metric_samples if max_metric_samples > 0 else []  # type: List[Optional[float]]
         self.stored_metric_samples = 0
         self.total_metric_samples = 0
+        self.skipped_metric_samples = 0
 
     def sample(self, value):
         # type: (float) -> None
@@ -44,7 +45,9 @@ class MaxSampleMetric(object):
                 self.data[self.stored_metric_samples] = value
                 self.stored_metric_samples += 1
             else:
-                i = random.randint(0, self.total_metric_samples - 1)
+                # Only points that passed rate sampling compete for a reservoir slot.
+                eligible = self.total_metric_samples - self.skipped_metric_samples
+                i = random.randint(0, eligible - 1)
                 if i < self.max_metric_samples:
                     self.data[i] = value
         else:
@@ -53,11 +56,12 @@ class MaxSampleMetric(object):
     def skip_sample(self):
         # type: () -> None
         self.total_metric_samples += 1
+        self.skipped_metric_samples += 1
 
     def flush(self):
         # type: () -> List[MetricAggregator]
         with self.lock:
-            rate = self.stored_metric_samples / self.total_metric_samples
+            rate = float(self.stored_metric_samples) / self.total_metric_samples
             return [
                 # casting self.data[i] to float as it is officially Optional[float]
                 # but always float between 0 and self.stored_metric_samples - 1
