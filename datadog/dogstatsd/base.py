@@ -1467,7 +1467,7 @@ class DogStatsd(object):
         >>> statsd.gauge("users.online", 123, 1713804588)
         >>> statsd.gauge("active.connections", 1001, 1713804588, tags=["protocol:http"])
         """
-        if self._disable_aggregation:
+        if self._disable_aggregation or timestamp > 0:
             self._report(metric, "g", value, tags, sample_rate, timestamp, cardinality=cardinality)
         else:
             self.aggregator.gauge(metric, value, tags, sample_rate, timestamp, cardinality=cardinality)
@@ -1509,7 +1509,7 @@ class DogStatsd(object):
 
         >>> statsd.count("files.transferred", 124, timestamp=1713804588)
         """
-        if self._disable_aggregation:
+        if self._disable_aggregation or timestamp > 0:
             self._report(metric, "c", value, tags, sample_rate, timestamp, cardinality=cardinality)
         else:
             self.aggregator.count(metric, value, tags, sample_rate, timestamp, cardinality=cardinality)

@@ -1825,6 +1825,56 @@ async def print_foo():
                     "timestamped line leaked into an expiring packet",
                 )
 
+    def test_timestamped_counts_and_gauges_bypass_aggregation(self):
+        statsd = DogStatsd(disable_aggregation=False, flush_interval=0, disable_telemetry=True)
+        sent = []
+        statsd._send = lambda packet, timestamped=False: sent.append((packet, timestamped))
+
+        for value in (2, 3):
+            statsd.count_with_timestamp("jobs", value, 1713804588)
+            statsd.gauge_with_timestamp("workers", value, 1713804588)
+            statsd.count("jobs", value)
+            statsd.gauge("workers", value)
+
+        # Each timestamped value is final, even within the same second.
+        self.assertEqual(
+            [packet.split("|")[0] for packet, _ in sent],
+            ["jobs:2", "workers:2", "jobs:3", "workers:3"],
+        )
+        for packet, timestamped in sent:
+            self.assertTrue(timestamped)
+            self.assertIn("|T1713804588", packet)
+
+        del sent[:]
+        statsd.flush_aggregated_metrics()
+        self.assertEqual(sorted(packet.split("|")[0] for packet, _ in sent), ["jobs:5", "workers:3"])
+
+    def test_aggregated_counts_with_same_name_split_by_timestamping(self):
+        statsd = DogStatsd(
+            disable_aggregation=False, disable_buffering=False, flush_interval=0, disable_telemetry=True
+        )
+        sent = []
+        statsd._send_to_server = lambda packet, timestamped=False: sent.append((packet, timestamped))
+
+        for timestamped_first in (False, True):
+            del sent[:]
+            if timestamped_first:
+                statsd.count_with_timestamp("jobs", 5, 1713804588)
+                statsd.count("jobs", 2)
+            else:
+                statsd.count("jobs", 2)
+                statsd.count_with_timestamp("jobs", 5, 1713804588)
+            statsd.flush_aggregated_metrics()
+            statsd.flush()
+
+            self.assertEqual(len(sent), 2, sent)
+            by_policy = {timestamped: packet for packet, timestamped in sent}
+            self.assertEqual(sorted(by_policy), [False, True])
+            self.assertTrue(by_policy[False].startswith("jobs:2|c"))
+            self.assertNotIn("|T", by_policy[False])
+            self.assertTrue(by_policy[True].startswith("jobs:5|c"))
+            self.assertIn("|T1713804588", by_policy[True])
+
     def test_mixed_batch_respects_max_payload_size_per_buffer(self):
         # Each buffer has to stay under _max_payload_size on its own, and one
         # buffer overflowing must not drag the other one out with it.
