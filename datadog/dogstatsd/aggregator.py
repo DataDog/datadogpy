@@ -105,9 +105,6 @@ class Aggregator(object):
             cardinality = self.cardinality
         validate_cardinality(cardinality)
         context = self.get_context(name, tags, cardinality)
-        # Counts and gauges from different seconds must keep their own timestamp.
-        if timestamp > 0:
-            context = (context, timestamp)
         with self._locks[metric_type]:
             if context in self.metrics_map[metric_type]:
                 self.metrics_map[metric_type][context].aggregate(value)

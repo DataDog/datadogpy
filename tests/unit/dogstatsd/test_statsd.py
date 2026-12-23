@@ -1825,6 +1825,30 @@ async def print_foo():
                     "timestamped line leaked into an expiring packet",
                 )
 
+    def test_timestamped_counts_and_gauges_bypass_aggregation(self):
+        statsd = DogStatsd(disable_aggregation=False, flush_interval=0, disable_telemetry=True)
+        sent = []
+        statsd._send = lambda packet, timestamped=False: sent.append((packet, timestamped))
+
+        for value in (2, 3):
+            statsd.count_with_timestamp("jobs", value, 1713804588)
+            statsd.gauge_with_timestamp("workers", value, 1713804588)
+            statsd.count("jobs", value)
+            statsd.gauge("workers", value)
+
+        # Each timestamped value is final, even within the same second.
+        self.assertEqual(
+            [packet.split("|")[0] for packet, _ in sent],
+            ["jobs:2", "workers:2", "jobs:3", "workers:3"],
+        )
+        for packet, timestamped in sent:
+            self.assertTrue(timestamped)
+            self.assertIn("|T1713804588", packet)
+
+        del sent[:]
+        statsd.flush_aggregated_metrics()
+        self.assertEqual(sorted(packet.split("|")[0] for packet, _ in sent), ["jobs:5", "workers:3"])
+
     def test_aggregated_counts_with_same_name_split_by_timestamping(self):
         statsd = DogStatsd(
             disable_aggregation=False, disable_buffering=False, flush_interval=0, disable_telemetry=True

@@ -34,27 +34,6 @@ class TestAggregator(unittest.TestCase):
             self.assertEqual(len(self.aggregator.max_sample_metric_map[MetricType.TIMING].values), 1)
             self.assertIn("timingTest:tag1,tag2", self.aggregator.max_sample_metric_map[MetricType.TIMING].values)
 
-    def test_count_and_gauge_aggregate_per_timestamp(self):
-        first = 1713804588
-        second = first + 1
-        for timestamp, value in [(first, 2), (second, 5), (0, 7), (first, 3)]:
-            self.aggregator.count("requests", value, None, 1, timestamp)
-            self.aggregator.gauge("workers", value, None, 1, timestamp, cardinality="low")
-
-        metrics = self.aggregator.flush_aggregated_metrics()
-        self.assertEqual(len(metrics), 6)
-        self.assertEqual(
-            {(m.name, m.timestamp): m.value for m in metrics},
-            {
-                ("requests", first): 5,
-                ("requests", second): 5,
-                ("requests", 0): 7,
-                ("workers", first): 3,
-                ("workers", second): 5,
-                ("workers", 0): 7,
-            },
-        )
-
     def test_aggregator_flush(self):
         tags = ["tag1", "tag2"]
 
