@@ -3,12 +3,13 @@
 # Unless explicitly stated otherwise all files in this repository are licensed under the BSD-3-Clause License.
 # This product includes software developed at Datadog (https://www.datadoghq.com/).
 # Copyright 2015-Present Datadog, Inc
+import io
 import unittest
 import mock
 import os
 import tempfile
 
-from datadog.dogshell.wrap import OutputReader, build_event_body, parse_options, execute, Timeout, poll_proc
+from datadog.dogshell.wrap import OutputReader, build_event_body, parse_options, execute, main, Timeout, poll_proc
 from datadog.util.compat import is_p3k
 
 
@@ -256,3 +257,40 @@ class TestDogwrap(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             execute('sleep 1', 10, 1, 1, 1, False)
+
+    def _run_main_buffered(self, stdout, stderr, encoding):
+        # type: (bytes, bytes, str) -> tuple
+        """
+        Run `dogwrap -b` on a command failing with exit code 3, with our own streams using `encoding`.
+        """
+        out, err = io.BytesIO(), io.BytesIO()
+        if is_p3k():
+            sys_out, sys_err = io.TextIOWrapper(out, encoding=encoding), io.TextIOWrapper(err, encoding=encoding)
+        else:
+            sys_out, sys_err = out, err
+
+        with mock.patch('sys.argv', ['dogwrap', '-n', 'job', '-k', 'key', '-b', 'cmd']), \
+                mock.patch('sys.stdout', sys_out), \
+                mock.patch('sys.stderr', sys_err), \
+                mock.patch('datadog.dogshell.wrap.initialize'), \
+                mock.patch('datadog.dogshell.wrap.execute', return_value=(3, stdout, stderr, 0.1)), \
+                mock.patch('datadog.dogshell.wrap.api.Event.create') as mock_create:
+            with self.assertRaises(SystemExit) as ctx:
+                main()
+
+        self.assertEqual(ctx.exception.code, 3)
+        mock_create.assert_called_once()
+        return out.getvalue(), err.getvalue()
+
+    def test_main_buffer_outs_invalid_utf8(self):
+        # type: () -> None
+        out, err = self._run_main_buffered(b'caf\xe9\n', b'\xff oops\n', 'utf-8')
+        self.assertEqual(out, b'caf\xe9\n')
+        self.assertEqual(err, b'\xff oops\n')
+
+    def test_main_buffer_outs_not_encodable_by_stdout(self):
+        # type: () -> None
+        text = u'caf\xe9 \u2713\n'.encode('utf-8')
+        out, err = self._run_main_buffered(text, text, 'ascii')
+        self.assertEqual(out, text)
+        self.assertEqual(err, text)
