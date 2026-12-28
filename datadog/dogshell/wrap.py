@@ -515,7 +515,9 @@ def main():
         stdout_buffer = sys.stdout.buffer if is_p3k() else sys.stdout  # type: IO[Any]
 
         stderr_buffer.write(stderr.strip() + b"\n")
+        stderr_buffer.flush()
         stdout_buffer.write(stdout.strip() + b"\n")
+        stdout_buffer.flush()
 
     if options.submit_mode == "all" or returncode != 0:
         if options.send_metric:

@@ -4,6 +4,7 @@
 # This product includes software developed at Datadog (https://www.datadoghq.com/).
 # Copyright 2015-Present Datadog, Inc
 import io
+from typing import Any
 import unittest
 import mock
 import os
@@ -265,22 +266,30 @@ class TestDogwrap(unittest.TestCase):
         """
         out, err = io.BytesIO(), io.BytesIO()
         if is_p3k():
-            sys_out, sys_err = io.TextIOWrapper(out, encoding=encoding), io.TextIOWrapper(err, encoding=encoding)
+            sys_out = io.TextIOWrapper(io.BufferedWriter(out), encoding=encoding)
+            sys_err = io.TextIOWrapper(io.BufferedWriter(err), encoding=encoding)
         else:
             sys_out, sys_err = out, err
+
+        # What had reached the underlying streams when the event was created
+        written = []
+
+        def create_event(**kwargs):
+            # type: (Any) -> None
+            written.extend([out.getvalue(), err.getvalue()])
 
         with mock.patch('sys.argv', ['dogwrap', '-n', 'job', '-k', 'key', '-b', 'cmd']), \
                 mock.patch('sys.stdout', sys_out), \
                 mock.patch('sys.stderr', sys_err), \
                 mock.patch('datadog.dogshell.wrap.initialize'), \
                 mock.patch('datadog.dogshell.wrap.execute', return_value=(3, stdout, stderr, 0.1)), \
-                mock.patch('datadog.dogshell.wrap.api.Event.create') as mock_create:
+                mock.patch('datadog.dogshell.wrap.api.Event.create', side_effect=create_event) as mock_create:
             with self.assertRaises(SystemExit) as ctx:
                 main()
 
         self.assertEqual(ctx.exception.code, 3)
         mock_create.assert_called_once()
-        return out.getvalue(), err.getvalue()
+        return tuple(written)
 
     def test_main_buffer_outs_invalid_utf8(self):
         # type: () -> None
