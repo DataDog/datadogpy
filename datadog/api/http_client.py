@@ -11,6 +11,7 @@ Priority:
 # stdlib
 import copy
 import logging
+import os
 import platform
 import sys
 from threading import Lock
@@ -211,8 +212,24 @@ class Urllib3Client(HTTPClient):
     HTTP client based on 3rd party `urllib3` module.
     """
 
-    _pool = None
-    _pool_lock = Lock()
+    # One pool for each value of `verify`, since a pool reuses its connections with the TLS settings it was created with
+    _pools = {}  # type: Dict[Any, Any]
+    _pools_lock = Lock()
+
+    @classmethod
+    def _get_pool(cls, timeout, verify, max_retries):
+        # type: (float, Any, int) -> Any
+        with cls._pools_lock:
+            pool = cls._pools.get(verify)
+            if pool is None:
+                tls_options = {"cert_reqs": "CERT_REQUIRED" if verify else "CERT_NONE"}
+                if verify and verify is not True:
+                    tls_options["ca_cert_dir" if os.path.isdir(verify) else "ca_certs"] = verify
+
+                pool = urllib3.PoolManager(retries=max_retries, timeout=timeout, **tls_options)
+                cls._pools[verify] = pool
+
+            return pool
 
     @classmethod
     def request(cls, method, url, headers, params, data, timeout, proxies, verify, max_retries):
@@ -222,17 +239,11 @@ class Urllib3Client(HTTPClient):
         exceptions for HTTP status codes that are not 2xx.
         """
         try:
-            with cls._pool_lock:
-                if cls._pool is None:
-                    cls._pool = urllib3.PoolManager(
-                        retries=max_retries,
-                        timeout=timeout,
-                        cert_reqs="CERT_REQUIRED" if verify else "CERT_NONE",
-                    )
+            pool = cls._get_pool(timeout, verify, max_retries)
 
             newheaders = copy.deepcopy(headers)
             newheaders["User-Agent"] = _get_user_agent_header()
-            response = cls._pool.request(
+            response = pool.request(
                 method, url, body=data, fields=params, headers=newheaders
             )
             cls.raise_on_status(response)
