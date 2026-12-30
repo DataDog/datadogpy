@@ -509,11 +509,15 @@ def main():
     }
 
     if options.buffer_outs:
-        stderr_out = stderr.decode("utf-8") if is_p3k() else stderr  # type: Union[bytes, str]
-        stdout_out = stdout.decode("utf-8") if is_p3k() else stdout  # type: Union[bytes, str]
+        # Forward the raw bytes: the output may not be valid UTF-8, or may not be
+        # encodable by our own streams, and that must not prevent the event below.
+        stderr_buffer = sys.stderr.buffer if is_p3k() else sys.stderr  # type: IO[Any]
+        stdout_buffer = sys.stdout.buffer if is_p3k() else sys.stdout  # type: IO[Any]
 
-        print(stderr_out.strip(), file=sys.stderr)
-        print(stdout_out.strip(), file=sys.stdout)
+        stderr_buffer.write(stderr.strip() + b"\n")
+        stderr_buffer.flush()
+        stdout_buffer.write(stdout.strip() + b"\n")
+        stdout_buffer.flush()
 
     if options.submit_mode == "all" or returncode != 0:
         if options.send_metric:
