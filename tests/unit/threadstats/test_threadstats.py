@@ -18,6 +18,7 @@ from mock import patch
 # datadog
 from datadog import ThreadStats, lambda_metric, datadog_lambda_wrapper
 from datadog.threadstats.aws_lambda import _get_lambda_stats
+from datadog.threadstats.metrics import Counter
 from tests.util.contextmanagers import preserve_environment_variable, EnvVars
 
 # Silence the logger.
@@ -387,6 +388,22 @@ class TestUnitThreadStats(unittest.TestCase):
         reporter.metrics = []
         dog.flush(150.0)
         assert len(reporter.metrics) == 0
+
+    def test_counter_keeps_a_running_total_of_integers(self):
+        counter = Counter('test.counter', None, None)
+        for value in range(1000):
+            counter.add_point(value)
+
+        assert counter.values == []
+        assert counter.flush(1000.0, 10)[0][1] == 49950.0
+
+    def test_counter_sums_floats_like_the_builtin(self):
+        for values in ([0.1] * 10, [3, 0.1, 0.2, 5, 0.3], [2 ** 53, 1, 1.0, 1], [1e16, 1, -1e16]):
+            counter = Counter('test.counter', None, None)
+            for value in values:
+                counter.add_point(value)
+
+            assert counter.flush(1000.0, 10)[0][1] == sum(values) / 10.0
 
     def test_counter(self):
         # Create some fake metrics.

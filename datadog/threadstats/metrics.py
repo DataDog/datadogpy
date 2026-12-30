@@ -73,13 +73,19 @@ class Counter(Metric):
         self.name = name
         self.tags = tags
         self.host = host
-        self.count = []
+        self.count = 0
+        self.values = []
 
     def add_point(self, value):
-        self.count.append(value)
+        # Integer sums are exact, so leading integers only need a running total. From the first
+        # other value on, points are kept so that `sum` rounds floats the same way at flush.
+        if not self.values and isinstance(value, int):
+            self.count += value
+        else:
+            self.values.append(value)
 
     def flush(self, timestamp, interval):
-        count = sum(self.count, 0)
+        count = sum(self.values, self.count)
         return [(timestamp, count / float(interval), self.name, self.tags, self.host, MetricType.Rate, interval)]
 
 
