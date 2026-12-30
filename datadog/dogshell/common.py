@@ -103,9 +103,10 @@ class DogshellConfig(IterableUserDict):
                             config.set("Connection", "apikey", api_key)
                             config.set("Connection", "appkey", app_key)
 
-                            f = open(config_file, "w")
-                            config.write(f)
-                            f.close()
+                            # It contains the keys, so only the owner may read it
+                            fd = os.open(config_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                            with os.fdopen(fd, "w") as f:
+                                config.write(f)
                             print("Wrote %s" % config_file)
                         elif response.strip().lower() == "n":
                             # Abort
